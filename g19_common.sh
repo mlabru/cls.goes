@@ -1,0 +1,774 @@
+# Centro Logístico de Simulação Meteorológica
+# Copyright (c) 1995-2026, Instituto de Controle do Espaço Aéreo
+#
+# g19_common.sh
+# funções do pipeline do GOES-19, usadas por g19_run.sh (cron).  TODA a
+# lógica de negócio vive aqui; o g19_run.sh só decide a ORDEM das etapas.
+# tudo roda em sequência, num único processo: a única trava é a de instância
+# do g19_run.sh (G19_CRON_LOCK), que impede duas execuções simultâneas.
+#
+# etapas, na ordem em que acontecem:
+# 1. download   -- download_new_files: baixa do INPE as imagens que faltam
+# 2. retenção   -- apply_retention_policy: apaga imagens velhas/excedentes
+# 3. animação   -- encode_animation_from_newest_frames: gera MP4 e GIF
+# 4. watchdog   -- check_data_staleness_and_alert: publica um vídeo de
+#                  alerta se o INPE parar de publicar
+#
+# sempre "source"ado (depois de g19_cfg.sh), nunca executado.  Só define
+# funções: nada roda no source.
+#
+# 2026.nov  mlabru  - imagens corrompidas (menores que GI_MIN_IMAGE_BYTES)
+#                     são descartadas no download e ignoradas pela
+#                     animação (is_image_too_small)
+#
+# 2026.out  mlabru  - só cron (como o 23.blitz; o daemon foi para .bkp/):
+#                     saem os locks de G19_RAW e de G19_METRICS, que só
+#                     protegiam os jobs paralelos do daemon
+#                   - refatoração para legibilidade: download, retenção,
+#                     encoder, métricas e watchdog (antes copiados quase
+#                     linha a linha no daemon e no cron) vieram para cá,
+#                     divididos em funções de uma responsabilidade só
+#                   - nomes descritivos: get_state -> read_state_file_or_zero,
+#                     safe_write -> write_file_atomically, remote_path ->
+#                     build_remote_month_url, touch_from_filename ->
+#                     set_mtime_from_filename_timestamp
+#                   - log() por cima do met_log (cls_common.sh): UTC,
+#                     rotação e nível [error] (era [erro])
+#
+# 2025.nov  mlabru  initial version (Linux/Bash)
+#
+# depends on: bash, coreutils, curl, ffmpeg, cls_common.sh e as
+#             variáveis de g19_cfg.sh
+# shellcheck shell=bash
+
+# check_log_size e met_log (cls_common.sh, compartilhado pelos projetos met)
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cls_common.sh"
+
+# quantidade de imagens novas baixadas na última chamada de download_new_files.
+# é global porque a função também escreve log, então não dá para "devolver"
+# o número pelo stdout com $(download_new_files)
+declare -gi GI_NEW_FILE_COUNT=0
+
+# quantidade de frames copiados na última chamada de
+# copy_frames_to_numbered_sequence (mesmo motivo de GI_NEW_FILE_COUNT)
+declare -gi GI_COPIED_FRAME_COUNT=0
+
+# ═════════════════════════════════════════════════════════════════════════════════════
+# utilitários gerais
+# ═════════════════════════════════════════════════════════════════════════════════════
+
+# -------------------------------------------------------------------------------------
+# logger com timestamp UTC e rotação (met_log): grava em G19_LOG, ecoando em
+# stderr -- o nível ([info]/[warn]/[error]) vem no início da mensagem
+#
+# uso: log "[info]: mensagem"
+#
+log()
+{
+    met_log "${G19_LOG}" "${G19_LOG_ERR}" "$@"
+
+} # log
+
+# -------------------------------------------------------------------------------------
+# cria todos os diretórios da aplicação.  Tem de ser a primeira ação do main:
+# log() escreve em G19_LOGS e a trava de instância fica em G19_STATE
+#
+# uso: ensure_directories
+#
+ensure_directories()
+{
+    mkdir -p "${G19_LOGS}" "${G19_OUT}" "${G19_RAW}" "${G19_STATE}" "${G19_TEMP}"
+
+} # ensure_directories
+
+# -------------------------------------------------------------------------------------
+# lê o conteúdo de um arquivo de estado de uma linha só
+#
+# uso: read_state_file_or_zero <arquivo>
+# retorno: imprime o conteúdo do arquivo, ou "0" se ele não existir
+#
+read_state_file_or_zero()
+{
+    # parameters
+    local ls_state_file="$1"
+
+    if [[ ! -f "${ls_state_file}" ]]; then
+        echo 0
+        return 0
+    fi
+
+    cat "${ls_state_file}"
+
+} # read_state_file_or_zero
+
+# -------------------------------------------------------------------------------------
+# grava um conteúdo num arquivo de forma atômica: escreve num temporário ao
+# lado e renomeia (mv no mesmo filesystem é atômico).  Quem lê o arquivo vê
+# sempre o conteúdo antigo inteiro ou o novo inteiro, nunca pela metade
+#
+# uso: write_file_atomically <arquivo> <conteúdo>
+#
+write_file_atomically()
+{
+    # parameters
+    local ls_target_file="$1"
+    local ls_content="$2"
+
+    printf '%s\n' "${ls_content}" > "${ls_target_file}.tmp"
+    mv "${ls_target_file}.tmp" "${ls_target_file}"
+
+} # write_file_atomically
+
+# -------------------------------------------------------------------------------------
+# monta o caminho de um arquivo temporário em G19_OUT para o ffmpeg escrever
+# antes do "mv" que publica o resultado.  O PID ($$) entra no nome para
+# nunca reaproveitar o temporário de uma execução anterior que tenha sido
+# interrompida.  A extensão é obrigatória: é por ela que o ffmpeg escolhe o
+# formato.
+#
+# uso: build_temporary_output_path <rótulo> <extensão>
+# retorno: imprime o caminho (o arquivo não é criado)
+#
+build_temporary_output_path()
+{
+    # parameters
+    local ls_label="$1"
+    local ls_extension="$2"
+
+    echo "${G19_OUT}/.tmp_${ls_label}.$$.${ls_extension}"
+
+} # build_temporary_output_path
+
+# ═════════════════════════════════════════════════════════════════════════════════════
+# timestamp no nome do arquivo -> data de modificação (mtime)
+# ═════════════════════════════════════════════════════════════════════════════════════
+
+# -------------------------------------------------------------------------------------
+# extrai o timestamp YYYYMMDDhhmm (UTC) do nome de uma imagem do INPE: é o
+# trecho depois do último "_", sem a extensão.
+# exemplo: /x/S11161213_202604061750.jpg -> 202604061750
+#
+# uso: extract_timestamp_from_filename <arquivo>
+# retorno: imprime o timestamp e retorna 0; retorna 1 se não forem
+#          exatamente 12 dígitos
+#
+extract_timestamp_from_filename()
+{
+    # parameters
+    local ls_file_path="$1"
+
+    # "S11161213_202604061750.jpg" (sem diretório)
+    local ls_file_name="${ls_file_path##*/}"
+    # "S11161213_202604061750" (sem extensão)
+    local ls_name_without_extension="${ls_file_name%.*}"
+    # "202604061750" (depois do último "_")
+    local ls_timestamp="${ls_name_without_extension##*_}"
+
+    if [[ ! "${ls_timestamp}" =~ ^[0-9]{12}$ ]]; then
+        return 1
+    fi
+
+    echo "${ls_timestamp}"
+
+} # extract_timestamp_from_filename
+
+# -------------------------------------------------------------------------------------
+# converte um timestamp YYYYMMDDhhmm em UTC para o formato do "touch -t"
+# (YYYYMMDDhhmm.ss) no fuso horário LOCAL, que é o que o touch espera.  O
+# "date -d" também rejeita datas impossíveis (mês 13, 30 de fevereiro...)
+#
+# uso: convert_utc_timestamp_to_touch_format <YYYYMMDDhhmm>
+# retorno: imprime a data no formato do touch e retorna 0; retorna 1 se a
+#          data for inválida
+#
+convert_utc_timestamp_to_touch_format()
+{
+    # parameters
+    local ls_timestamp="$1"
+
+    # "202604061750" -> "2026-04-06 17:50 UTC"
+    local ls_readable_utc_date="${ls_timestamp:0:4}-${ls_timestamp:4:2}-${ls_timestamp:6:2} ${ls_timestamp:8:2}:${ls_timestamp:10:2} UTC"
+
+    date -d "${ls_readable_utc_date}" +"%Y%m%d%H%M.%S" 2>/dev/null
+
+} # convert_utc_timestamp_to_touch_format
+
+# -------------------------------------------------------------------------------------
+# ajusta a data de modificação (mtime) de uma imagem para o horário de
+# captura gravado no nome dela.  Assim, ordenar as imagens por mtime é o
+# mesmo que ordená-las por horário de captura -- e é isso que a retenção e o
+# encoder fazem.
+#
+# uso: set_mtime_from_filename_timestamp <arquivo>
+# retorno: 0 se ajustou, 1 se o nome não tem um timestamp válido
+#
+set_mtime_from_filename_timestamp()
+{
+    # parameters
+    local ls_file_path="$1"
+
+    local ls_timestamp
+    if ! ls_timestamp=$(extract_timestamp_from_filename "${ls_file_path}"); then
+        log "[error]: nome sem timestamp YYYYMMDDhhmm válido: '${ls_file_path}'"
+        return 1
+    fi
+
+    local ls_touch_date
+    if ! ls_touch_date=$(convert_utc_timestamp_to_touch_format "${ls_timestamp}"); then
+        log "[error]: timestamp com data impossível ('${ls_timestamp}') em '${ls_file_path}'"
+        return 1
+    fi
+
+    touch -t "${ls_touch_date}" "${ls_file_path}"
+
+} # set_mtime_from_filename_timestamp
+
+# ═════════════════════════════════════════════════════════════════════════════════════
+# etapa 1: download
+# ═════════════════════════════════════════════════════════════════════════════════════
+
+# -------------------------------------------------------------------------------------
+# monta a URL do diretório remoto do mês corrente.  O INPE separa as imagens
+# em <ano>/<mês>/; por isso a URL é recalculada a cada chamada, e não fixada
+# como constante em g19_cfg.sh
+#
+# uso: build_remote_month_url
+# retorno: imprime a URL, terminada em "/"
+#
+build_remote_month_url()
+{
+    echo "${REMOTE_URL}/$(date +%Y)/$(date +%m)/"
+
+} # build_remote_month_url
+
+# -------------------------------------------------------------------------------------
+# lista os nomes das imagens publicadas num diretório remoto, lendo os links
+# href="....jpg" do índice HTML gerado pelo servidor do INPE
+#
+# uso: list_remote_files <url do diretório>
+# retorno: imprime um nome por linha, em ordem alfabética (que, pelo formato
+#          dos nomes, é também a ordem cronológica)
+#
+list_remote_files()
+{
+    # parameters
+    local ls_directory_url="$1"
+
+    # 1. baixa o índice HTML
+    # 2. extrai os atributos href="<algo>.jpg"
+    # 3. fica só com o valor entre aspas
+    # 4. descarta links com "/" (subdiretórios, caminhos absolutos)
+    curl -fsSL "${ls_directory_url}" \
+    | grep -oE 'href="[^"]+\.'"${GS_IMG_EXT}"'"' \
+    | cut -d'"' -f2 \
+    | grep -v '/' \
+    | sort
+
+} # list_remote_files
+
+# -------------------------------------------------------------------------------------
+# o INPE às vezes publica uma imagem corrompida, que vem sempre com menos de
+# 100 KiB.  Uma imagem menor que GI_MIN_IMAGE_BYTES é tratada como corrompida
+#
+# uso: is_image_too_small <caminho da imagem>
+# retorno: 0 se a imagem é menor que o mínimo (corrompida), 1 caso contrário
+#
+is_image_too_small()
+{
+    # parameters
+    local ls_image_path="$1"
+
+    local li_size
+    li_size="$(stat -c %s "${ls_image_path}" 2>/dev/null)" || return 0
+
+    (( li_size < GI_MIN_IMAGE_BYTES ))
+
+} # is_image_too_small
+
+# -------------------------------------------------------------------------------------
+# baixa uma imagem para G19_RAW.  O download vai primeiro para um arquivo
+# oculto ".tmp_<nome>" na MESMA pasta e só depois é renomeado: o rename é
+# atômico, então nenhum leitor (o encoder, uma cópia manual) enxerga uma
+# imagem pela metade, e um download interrompido não deixa lixo com nome
+# de imagem válida.  Uma imagem corrompida (ver is_image_too_small) é
+# descartada: como não fica em G19_RAW, é baixada de novo na rodada
+# seguinte, caso o INPE a republique íntegra
+#
+# uso: download_one_file <url do diretório> <nome do arquivo>
+# retorno: 0 se baixou, 1 se o download falhou
+#
+download_one_file()
+{
+    # parameters
+    local ls_directory_url="$1"
+    local ls_file_name="$2"
+
+    local ls_temporary_path="${G19_RAW}/.tmp_${ls_file_name}"
+    local ls_final_path="${G19_RAW}/${ls_file_name}"
+
+    log "[info]: baixando: ${ls_file_name}"
+
+    if ! curl --fail --silent --show-error \
+              --retry 3 --retry-delay 5 \
+              --connect-timeout 10 --max-time 120 \
+              "${ls_directory_url}${ls_file_name}" -o "${ls_temporary_path}"; then
+        log "[error]: falha no download de ${ls_file_name}"
+        rm -f "${ls_temporary_path}"
+        return 1
+    fi
+
+    if is_image_too_small "${ls_temporary_path}"; then
+        log "[warn]: ${ls_file_name} corrompida (menor que ${GI_MIN_IMAGE_BYTES} bytes), descartada"
+        rm -f "${ls_temporary_path}"
+        return 1
+    fi
+
+    # sem um mtime correto a imagem ainda serve, só fica fora de ordem: avisa
+    # e segue em frente em vez de perder o download
+    if ! set_mtime_from_filename_timestamp "${ls_temporary_path}"; then
+        log "[warn]: ${ls_file_name} mantida com o mtime do download"
+    fi
+
+    mv "${ls_temporary_path}" "${ls_final_path}"
+
+} # download_one_file
+
+# -------------------------------------------------------------------------------------
+# confere as GI_MAX_FILES imagens mais recentes do índice remoto e baixa as
+# que ainda não existem em G19_RAW.  Se baixou alguma, registra o
+# horário em GS_LAST_EVENT_FILE, que é o que o watchdog observa.
+#
+# uso: download_new_files
+# retorno: 0 sempre (falhas individuais vão para o log); a quantidade de
+#          imagens baixadas fica na global GI_NEW_FILE_COUNT
+#
+download_new_files()
+{
+    GI_NEW_FILE_COUNT=0
+
+    # calculada uma vez só: a listagem e os downloads usam o mesmo mês mesmo
+    # se a virada do mês acontecer no meio da rodada
+    local ls_directory_url
+    ls_directory_url="$(build_remote_month_url)"
+
+    log "[info]: verificando novos arquivos em ${ls_directory_url}..."
+
+    # o diretório pode ter sido apagado à mão com o processo rodando
+    mkdir -p "${G19_RAW}"
+
+    local larr_remote_files=()
+    mapfile -t larr_remote_files < <(list_remote_files "${ls_directory_url}" \
+                                     | tail -n "${GI_MAX_FILES}")
+
+    if (( ${#larr_remote_files[@]} == 0 )); then
+        log "[warn]: nenhuma imagem encontrada no índice remoto (servidor fora do ar?)"
+        return 0
+    fi
+
+    local ls_file_name
+    for ls_file_name in "${larr_remote_files[@]}"; do
+        # já baixada em uma rodada anterior ?
+        if [[ -f "${G19_RAW}/${ls_file_name}" ]]; then
+            continue
+        fi
+
+        if download_one_file "${ls_directory_url}" "${ls_file_name}"; then
+            GI_NEW_FILE_COUNT+=1
+        fi
+    done
+
+    if (( GI_NEW_FILE_COUNT > 0 )); then
+        write_file_atomically "${GS_LAST_EVENT_FILE}" "$(date +%s)"
+    fi
+
+    log "[info]: ${GI_NEW_FILE_COUNT} imagem(ns) nova(s) baixada(s)."
+
+} # download_new_files
+
+# ═════════════════════════════════════════════════════════════════════════════════════
+# etapa 2: retenção
+# ═════════════════════════════════════════════════════════════════════════════════════
+
+# -------------------------------------------------------------------------------------
+# lista as imagens de G19_RAW da mais nova para a mais antiga (por mtime).
+# o filtro "! -name '.tmp_*'" ignora downloads ainda em andamento (ver
+# download_one_file): eles também terminam em ".jpg"
+#
+# uso: list_local_frames_newest_first
+# retorno: imprime um caminho por linha
+#
+list_local_frames_newest_first()
+{
+    # "%T@ %p" = "<mtime em segundos> <caminho>"; ordena pelo mtime e
+    # depois descarta essa primeira coluna
+    find "${G19_RAW}" -type f -name "*.${GS_IMG_EXT}" ! -name '.tmp_*' -printf "%T@ %p\n" \
+    | sort -nr \
+    | cut -d' ' -f2-
+
+} # list_local_frames_newest_first
+
+# -------------------------------------------------------------------------------------
+# apaga de G19_RAW as imagens com mais de GI_MAX_AGE_MIN minutos
+#
+# uso: delete_frames_older_than_max_age
+#
+delete_frames_older_than_max_age()
+{
+    log "[info]: aplicando retenção por tempo (${GI_MAX_AGE_MIN} min)..."
+
+    find "${G19_RAW}" -type f -name "*.${GS_IMG_EXT}" ! -name '.tmp_*' \
+         -mmin +"${GI_MAX_AGE_MIN}" -delete
+
+} # delete_frames_older_than_max_age
+
+# -------------------------------------------------------------------------------------
+# mantém em G19_RAW só as GI_MAX_FILES imagens mais recentes; apaga o resto
+#
+# uso: delete_frames_beyond_max_count
+#
+delete_frames_beyond_max_count()
+{
+    log "[info]: aplicando retenção por quantidade (max ${GI_MAX_FILES})..."
+
+    local larr_frames_newest_first=()
+    mapfile -t larr_frames_newest_first < <(list_local_frames_newest_first)
+
+    if (( ${#larr_frames_newest_first[@]} <= GI_MAX_FILES )); then
+        return 0
+    fi
+
+    # tudo a partir da posição GI_MAX_FILES (contando de 0) é excedente
+    local ls_frame_path
+    for ls_frame_path in "${larr_frames_newest_first[@]:GI_MAX_FILES}"; do
+        log "[warn]: removendo (excesso): ${ls_frame_path}"
+        rm -f "${ls_frame_path}"
+    done
+
+} # delete_frames_beyond_max_count
+
+# -------------------------------------------------------------------------------------
+# aplica as duas regras de retenção em G19_RAW: primeiro por idade, depois
+# por quantidade
+#
+# uso: apply_retention_policy
+#
+apply_retention_policy()
+{
+    delete_frames_older_than_max_age
+    delete_frames_beyond_max_count
+
+} # apply_retention_policy
+
+# ═════════════════════════════════════════════════════════════════════════════════════
+# etapa 3: animação (MP4 + GIF)
+# ═════════════════════════════════════════════════════════════════════════════════════
+
+# -------------------------------------------------------------------------------------
+# lista as GI_MAX_FILES imagens mais recentes de G19_RAW, da mais ANTIGA para
+# a mais nova (a ordem em que aparecem na animação).  Imagens corrompidas
+# (ver is_image_too_small) ficam de fora
+#
+# uso: list_frames_for_animation
+# retorno: imprime um caminho por linha
+#
+list_frames_for_animation()
+{
+    local ls_frame_path
+    local larr_valid_frames=()
+
+    # as N mais novas válidas...
+    while IFS= read -r ls_frame_path; do
+        if is_image_too_small "${ls_frame_path}"; then
+            log "[warn]: ignorando imagem corrompida: ${ls_frame_path}"
+            continue
+        fi
+
+        larr_valid_frames+=("${ls_frame_path}")
+        (( ${#larr_valid_frames[@]} < GI_MAX_FILES )) || break
+    done < <(list_local_frames_newest_first)
+
+    (( ${#larr_valid_frames[@]} > 0 )) || return 0
+
+    # ...depois invertidas (tac) para a ordem cronológica
+    printf '%s\n' "${larr_valid_frames[@]}" | tac
+
+} # list_frames_for_animation
+
+# -------------------------------------------------------------------------------------
+# copia as imagens recebidas para G19_TEMP como frame_000.jpg,
+# frame_001.jpg, ... -- o ffmpeg lê uma sequência numerada com o padrão
+# "frame_%03d.jpg".  Os frames da animação anterior são apagados antes.
+#
+# uso: copy_frames_to_numbered_sequence <imagem> [imagem...]
+# retorno: a quantidade copiada fica na global GI_COPIED_FRAME_COUNT
+#
+copy_frames_to_numbered_sequence()
+{
+    GI_COPIED_FRAME_COUNT=0
+
+    rm -f "${G19_TEMP}"/*."${GS_IMG_EXT}"
+
+    local ls_frame_path ls_frame_number
+    for ls_frame_path in "$@"; do
+        # a retenção pode ter apagado a imagem depois da listagem
+        if [[ ! -f "${ls_frame_path}" ]]; then
+            continue
+        fi
+
+        # 0 -> "000", 1 -> "001", ...
+        printf -v ls_frame_number "%03d" "${GI_COPIED_FRAME_COUNT}"
+        cp "${ls_frame_path}" "${G19_TEMP}/frame_${ls_frame_number}.${GS_IMG_EXT}"
+
+        GI_COPIED_FRAME_COUNT+=1
+    done
+
+} # copy_frames_to_numbered_sequence
+
+# -------------------------------------------------------------------------------------
+# gera o MP4 a partir da sequência de G19_TEMP e o publica em G19_OUT.  O
+# ffmpeg escreve num temporário e só o "mv" final substitui o MP4 publicado:
+# o painel nunca lê um vídeo pela metade, e um erro não apaga o anterior
+#
+# uso: encode_mp4_from_sequence
+# retorno: 0 se publicou, 1 se o ffmpeg falhou
+#
+encode_mp4_from_sequence()
+{
+    local ls_temporary_mp4
+    ls_temporary_mp4="$(build_temporary_output_path animation mp4)"
+
+    # libx264 + yuv420p: compatível com qualquer navegador
+    # +faststart: o vídeo começa a tocar antes de baixar inteiro
+    # -vsync cfr: taxa de quadros constante
+    if ! ffmpeg -y -loglevel error \
+                -framerate "${GI_ANIMATION_FPS}" \
+                -i "${G19_TEMP}/frame_%03d.${GS_IMG_EXT}" \
+                -c:v libx264 \
+                -pix_fmt yuv420p \
+                -movflags +faststart \
+                -vsync cfr \
+                "${ls_temporary_mp4}"; then
+        log "[error]: ffmpeg falhou na geração do MP4"
+        rm -f "${ls_temporary_mp4}"
+        return 1
+    fi
+
+    mv "${ls_temporary_mp4}" "${G19_OUT}/${GOES1913_MP4}"
+
+} # encode_mp4_from_sequence
+
+# -------------------------------------------------------------------------------------
+# gera o GIF a partir da sequência de G19_TEMP e o publica em G19_OUT.  São
+# duas chamadas ao ffmpeg: a 1a calcula uma paleta de 256 cores sob medida
+# para estes frames (palette.png) e a 2a converte usando essa paleta -- fica
+# bem mais nítido do que a paleta genérica.  Publica via temporário + mv,
+# como o MP4.
+#
+# uso: encode_gif_from_sequence
+# retorno: 0 se publicou, 1 se o ffmpeg falhou
+#
+encode_gif_from_sequence()
+{
+    local ls_palette_path="${G19_TEMP}/palette.png"
+    local ls_temporary_gif
+    ls_temporary_gif="$(build_temporary_output_path animation gif)"
+
+    if ! ffmpeg -y -loglevel error \
+                -framerate "${GI_ANIMATION_FPS}" \
+                -i "${G19_TEMP}/frame_%03d.${GS_IMG_EXT}" \
+                -vf "scale=iw:-1:flags=lanczos,palettegen" \
+                "${ls_palette_path}"; then
+        log "[error]: ffmpeg falhou na geração da paleta do GIF"
+        rm -f "${ls_temporary_gif}"
+        return 1
+    fi
+
+    if ! ffmpeg -y -loglevel error \
+                -framerate "${GI_ANIMATION_FPS}" \
+                -i "${G19_TEMP}/frame_%03d.${GS_IMG_EXT}" \
+                -i "${ls_palette_path}" \
+                -filter_complex "scale=iw:-1:flags=lanczos[x];[x][1:v]paletteuse" \
+                "${ls_temporary_gif}"; then
+        log "[error]: ffmpeg falhou na geração do GIF"
+        rm -f "${ls_temporary_gif}"
+        return 1
+    fi
+
+    mv "${ls_temporary_gif}" "${G19_OUT}/${GOES1913_GIF}"
+
+} # encode_gif_from_sequence
+
+# -------------------------------------------------------------------------------------
+# substitui o arquivo de métricas pelo resultado da última animação
+# (frames=, last_update=).  O idle_minutes= some por um instante: o watchdog,
+# que roda logo depois na mesma execução, o recoloca.
+#
+# uso: write_animation_metrics <quantidade de frames>
+#
+write_animation_metrics()
+{
+    # parameters
+    local li_frame_count="$1"
+
+    write_file_atomically "${G19_METRICS}" \
+                          "$(printf 'frames=%s\nlast_update=%s' "${li_frame_count}" "$(date)")"
+
+} # write_animation_metrics
+
+# -------------------------------------------------------------------------------------
+# gera e publica a animação (MP4 + GIF) com as GI_MAX_FILES imagens mais
+# recentes de G19_RAW.  Fluxo:
+#   1. lista as imagens (ver list_frames_for_animation)
+#   2. copia para a sequência numerada em G19_TEMP
+#   3. gera o MP4 e, se deu certo, grava as métricas
+#   4. gera o GIF (independente do MP4: uma falha não impede a outra)
+#
+# uso: encode_animation_from_newest_frames
+# retorno: 0 se publicou MP4 e GIF; 1 se não havia imagem ou algum falhou
+#
+encode_animation_from_newest_frames()
+{
+    log "[info]: gerando animação..."
+
+    local larr_frames=()
+    mapfile -t larr_frames < <(list_frames_for_animation)
+
+    if (( ${#larr_frames[@]} == 0 )); then
+        log "[warn]: nenhuma imagem em ${G19_RAW}; animação não gerada."
+        return 1
+    fi
+
+    copy_frames_to_numbered_sequence "${larr_frames[@]}"
+
+    if (( GI_COPIED_FRAME_COUNT == 0 )); then
+        log "[warn]: as imagens listadas sumiram antes da cópia; animação não gerada."
+        return 1
+    fi
+
+    local li_rc=0
+
+    if encode_mp4_from_sequence; then
+        write_animation_metrics "${GI_COPIED_FRAME_COUNT}"
+    else
+        li_rc=1
+    fi
+
+    encode_gif_from_sequence || li_rc=1
+
+    log "[info]: animação concluída (${GI_COPIED_FRAME_COUNT} frames)."
+
+    return "${li_rc}"
+
+} # encode_animation_from_newest_frames
+
+# ═════════════════════════════════════════════════════════════════════════════════════
+# etapa 4: watchdog (dados parados)
+# ═════════════════════════════════════════════════════════════════════════════════════
+
+# -------------------------------------------------------------------------------------
+# calcula há quantos minutos nenhuma imagem nova chega (desde o horário
+# gravado em GS_LAST_EVENT_FILE por download_new_files)
+#
+# uso: compute_idle_minutes
+# retorno: imprime o número de minutos (inteiro)
+#
+compute_idle_minutes()
+{
+    local li_now_epoch li_last_event_epoch
+    li_now_epoch="$(date +%s)"
+    li_last_event_epoch="$(read_state_file_or_zero "${GS_LAST_EVENT_FILE}")"
+
+    echo $(( (li_now_epoch - li_last_event_epoch) / 60 ))
+
+} # compute_idle_minutes
+
+# -------------------------------------------------------------------------------------
+# grava idle_minutes=<n> no arquivo de métricas, preservando as outras
+# chaves (frames=, last_update=)
+#
+# uso: update_idle_minutes_in_metrics <minutos>
+#
+update_idle_minutes_in_metrics()
+{
+    # parameters
+    local li_idle_minutes="$1"
+
+    # todas as linhas, menos a idle_minutes= antiga (se o arquivo não
+    # existir, o grep falha e o "|| true" segue com o conteúdo vazio)
+    local ls_other_metrics
+    ls_other_metrics="$(grep -v '^idle_minutes=' "${G19_METRICS}" 2>/dev/null || true)"
+
+    if [[ -z "${ls_other_metrics}" ]]; then
+        write_file_atomically "${G19_METRICS}" "idle_minutes=${li_idle_minutes}"
+        return 0
+    fi
+
+    write_file_atomically "${G19_METRICS}" \
+                          "$(printf '%s\nidle_minutes=%s' "${ls_other_metrics}" "${li_idle_minutes}")"
+
+} # update_idle_minutes_in_metrics
+
+# -------------------------------------------------------------------------------------
+# gera um MP4 preto com o texto GS_ALERT_TEXT e o publica no lugar da
+# animação, para o painel deixar claro que as imagens estão desatualizadas.
+# publica via temporário + mv, como as animações.
+#
+# uso: encode_unavailable_alert_video
+# retorno: 0 se publicou, 1 se o ffmpeg falhou
+#
+encode_unavailable_alert_video()
+{
+    local ls_temporary_mp4
+    ls_temporary_mp4="$(build_temporary_output_path alert mp4)"
+
+    # lavfi color: fundo preto gerado pelo próprio ffmpeg (sem imagem de entrada)
+    # drawtext: texto branco centralizado
+    if ! ffmpeg -y -loglevel error \
+                -f lavfi -i "color=c=black:s=${GS_ALERT_SIZE}:d=${GI_ALERT_DURATION_SEC}" \
+                -vf "drawtext=text='${GS_ALERT_TEXT}':fontcolor=white:fontsize=40:x=(w-text_w)/2:y=(h-text_h)/2" \
+                -c:v libx264 -pix_fmt yuv420p \
+                "${ls_temporary_mp4}"; then
+        log "[error]: ffmpeg falhou na geração do vídeo de alerta"
+        rm -f "${ls_temporary_mp4}"
+        return 1
+    fi
+
+    mv "${ls_temporary_mp4}" "${G19_OUT}/${GOES1913_MP4}"
+
+} # encode_unavailable_alert_video
+
+# -------------------------------------------------------------------------------------
+# uma verificação do watchdog:
+#   1. calcula há quantos minutos não chega imagem e grava em idle_minutes=
+#   2. dados recentes -> marca o alerta como inativo e termina
+#   3. alerta já publicado -> termina (não recodifica a cada execução)
+#   4. publica o vídeo de alerta e marca o alerta como ativo
+# a próxima animação gerada substitui o vídeo de alerta automaticamente.
+#
+# uso: check_data_staleness_and_alert
+#
+check_data_staleness_and_alert()
+{
+    local li_idle_minutes
+    li_idle_minutes="$(compute_idle_minutes)"
+
+    update_idle_minutes_in_metrics "${li_idle_minutes}"
+
+    if (( li_idle_minutes <= GI_TIMEOUT_MIN )); then
+        write_file_atomically "${GS_ALERT_ACTIVE_FILE}" "0"
+        return 0
+    fi
+
+    if [[ "$(read_state_file_or_zero "${GS_ALERT_ACTIVE_FILE}")" == "1" ]]; then
+        return 0
+    fi
+
+    log "[warn]: sem dados há ${li_idle_minutes} min -> publicando vídeo de alerta."
+
+    if encode_unavailable_alert_video; then
+        write_file_atomically "${GS_ALERT_ACTIVE_FILE}" "1"
+    fi
+
+} # check_data_staleness_and_alert
+
+# < the end >--------------------------------------------------------------------------
