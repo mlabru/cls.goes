@@ -11,7 +11,10 @@
 # todo caminho deriva de G19_PATH, que pode ser sobreposto pelo ambiente
 # (ex.: G19_PATH=/tmp/g19 bash g19_run.sh) para testar sem tocar na produção.
 #
-# 2026.nov  mlabru  - GOES1913_STATUS e GI_STATUS_MAX_AGE_MIN (status do
+# 2026.nov  mlabru  - GS_ALERT_FONT_FILE, GS_ALERT_FONT_CANDIDATES e
+#                     GS_ALERT_FALLBACK_COLOR: fonte explícita do alerta e
+#                     alerta sem texto quando o drawtext falha
+#                   - GOES1913_STATUS e GI_STATUS_MAX_AGE_MIN (status do
 #                     pipeline para o painel / g19_check.sh)
 #                   - GI_ANIMATION_WIDTH e GI_MP4_CRF: animação na metade
 #                     da largura (saídas ~4x menores)
@@ -159,5 +162,18 @@ GI_STATUS_MAX_AGE_MIN="${GI_STATUS_MAX_AGE_MIN:-25}"
 GS_ALERT_TEXT="IMAGEM GOES-19 INDISPONIVEL"
 GS_ALERT_SIZE="800x600"
 GI_ALERT_DURATION_SEC=10
+
+# fonte (TTF/OTF) do texto do alerta.  Vazia: resolve_alert_font_file procura
+# com o fc-match e depois em GS_ALERT_FONT_CANDIDATES.  Sem fonte explícita o
+# drawtext depende do fontconfig do ffmpeg do host, e falha onde ele não
+# existe.  Pode ser sobreposta pelo ambiente.  O caminho não pode ter "'"
+GS_ALERT_FONT_FILE="${GS_ALERT_FONT_FILE:-}"
+# caminhos comuns de fontes (separados por ":"), tentados em ordem quando o
+# fc-match não acha nenhuma (Debian/Ubuntu, Fedora/RHEL, Arch)
+GS_ALERT_FONT_CANDIDATES="/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf:/usr/share/fonts/TTF/DejaVuSans-Bold.ttf:/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"
+# cor de fundo do alerta SEM texto, publicado quando o drawtext falha mesmo
+# assim (ffmpeg sem libfreetype, fonte ilegível): o painel ainda mostra algo
+# claramente diferente da animação
+GS_ALERT_FALLBACK_COLOR="darkred"
 
 # < the end >--------------------------------------------------------------------------

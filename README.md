@@ -25,7 +25,9 @@ A cada execução (cron, a cada 10 min) o pipeline:
 
 ## Dependências
 
-`bash`, coreutils (inclusive `timeout`), `curl`, `ffmpeg` (com o filtro `drawtext`) e `flock`.
+`bash`, coreutils (inclusive `timeout`), `curl`, `ffmpeg` e `flock`. Para o texto do alerta, o ffmpeg precisa do filtro
+`drawtext` (libfreetype) e de uma fonte: `GS_ALERT_FONT_FILE` em `g19_cfg.sh`, ou a que o `fc-match` achar, ou DejaVu/
+Liberation nos caminhos comuns. Sem isso, o alerta sai sem texto, com fundo vermelho-escuro.
 Para os testes: Python 3 e pytest.
 
 ## Instalação

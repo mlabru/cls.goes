@@ -690,4 +690,105 @@ def test_primeira_execucao_nao_publica_alerta(tmp_path):
     assert abs(time.time() - int(llst_lines[0])) < 60
     assert "0" == llst_lines[1]
 
+# ─────────────────────────────────────────────────────────────────────────────────────
+# fonte do alerta e alerta sem texto
+# ─────────────────────────────────────────────────────────────────────────────────────
+
+def test_resolve_alert_font_file_usa_a_configurada(tmp_path):
+    lpth_font = tmp_path / "minha.ttf"
+    lpth_font.write_bytes(b"x")
+
+    lproc = _run_bash(tmp_path, 'fc-match() { echo /nao/use.ttf; }; resolve_alert_font_file',
+                      {"GS_ALERT_FONT_FILE": str(lpth_font)})
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert str(lpth_font) == lproc.stdout.strip()
+
+def test_resolve_alert_font_file_configurada_ilegivel_cai_no_fc_match(tmp_path):
+    lpth_font = tmp_path / "do_fontconfig.ttf"
+    lpth_font.write_bytes(b"x")
+
+    lproc = _run_bash(tmp_path, f'fc-match() {{ printf %s "{lpth_font}"; }}; resolve_alert_font_file',
+                      {"GS_ALERT_FONT_FILE": "/nao/existe.ttf"})
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert str(lpth_font) == lproc.stdout.strip()
+    assert "fonte do alerta ilegível" in lproc.stderr
+
+def test_resolve_alert_font_file_sem_fc_match_usa_os_candidatos(tmp_path):
+    lpth_font = tmp_path / "candidata.ttf"
+    lpth_font.write_bytes(b"x")
+
+    # fc-match não acha nada; o 1o candidato não existe, o 2o sim
+    lproc = _run_bash(tmp_path, f'fc-match() {{ return 1; }}; '
+                                f'GS_ALERT_FONT_CANDIDATES="/nao/existe.ttf:{lpth_font}"; '
+                                f'resolve_alert_font_file')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert str(lpth_font) == lproc.stdout.strip()
+
+def test_resolve_alert_font_file_sem_nenhuma_fonte(tmp_path):
+    lproc = _run_bash(tmp_path, 'fc-match() { return 1; }; '
+                                'GS_ALERT_FONT_CANDIDATES="/nao/existe.ttf"; '
+                                'resolve_alert_font_file || echo "rc=$?"')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert "rc=1" == lproc.stdout.strip()
+
+@pytest.mark.parametrize("fs_font_file, fv_has_fontfile", [("/f/x.ttf", True), ("", False)],
+                         ids=["com_fonte", "sem_fonte"])
+def test_build_alert_text_filter(tmp_path, fs_font_file, fv_has_fontfile):
+    lproc = _run_bash(tmp_path, f'build_alert_text_filter "{fs_font_file}"')
+
+    assert 0 == lproc.returncode, lproc.stderr
+
+    ls_filter = lproc.stdout.strip()
+    assert ls_filter.startswith("drawtext=")
+    assert "text='IMAGEM GOES-19 INDISPONIVEL'" in ls_filter
+    assert ("fontfile='/f/x.ttf':" in ls_filter) == fv_has_fontfile
+
+def test_alerta_sem_texto_quando_o_drawtext_falha(tmp_path):
+    lpth_out = _base_dir(tmp_path) / "output"
+
+    # ffmpeg "sem libfreetype": falha com drawtext, funciona sem; registra o fundo usado
+    lproc = _run_bash(tmp_path, 'ffmpeg() { local ls_out="${@: -1}"; '
+                                '  [[ "$*" == *drawtext* ]] && return 1; '
+                                '  echo "$*" > "${ls_out}"; }; '
+                                'echo 0 > "${GS_LAST_EVENT_FILE}"; '
+                                'check_data_staleness_and_alert; '
+                                'cat "${GS_ALERT_ACTIVE_FILE}"')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert "alerta sem texto" in lproc.stderr
+    # alerta publicado (MP4 e GIF) e registrado como ativo
+    assert "1" == lproc.stdout.strip()
+    assert "c=darkred" in (lpth_out / "goes1913.mp4").read_text()
+    assert "c=darkred" in (lpth_out / "goes1913.gif").read_text()
+    assert ["goes1913.gif", "goes1913.mp4"] == sorted(lpth.name for lpth in lpth_out.iterdir())
+
+def test_alerta_nem_sem_texto_nao_marca_o_flag(tmp_path):
+    lproc = _run_bash(tmp_path, 'ffmpeg() { return 1; }; '
+                                'echo 0 > "${GS_LAST_EVENT_FILE}"; '
+                                'check_data_staleness_and_alert; '
+                                'read_state_file_or_zero "${GS_ALERT_ACTIVE_FILE}"')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    # nada publicado: o flag fica em 0 e a próxima execução tenta de novo
+    assert "0" == lproc.stdout.strip()
+    assert not (_base_dir(tmp_path) / "output" / "goes1913.mp4").exists()
+
+@needs_ffmpeg
+def test_alerta_com_fonte_resolvida_no_ffmpeg_real(tmp_path):
+    lproc = _run_bash(tmp_path, 'ls_font="$(resolve_alert_font_file)" || '
+                                '  { echo sem-fonte; exit 0; }; '
+                                'echo "$ls_font"; '
+                                'encode_alert_video_pair black "$(build_alert_text_filter "$ls_font")" && echo ok')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    if lproc.stdout.strip() == "sem-fonte":
+        pytest.skip("nenhuma fonte instalada neste host")
+
+    assert "ok" == lproc.stdout.split()[-1], lproc.stderr
+    assert (_base_dir(tmp_path) / "output" / "goes1913.gif").read_bytes().startswith(b"GIF8")
+
 # < the end >──────────────────────────────────────────────────────────────────────────

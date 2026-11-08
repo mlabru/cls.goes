@@ -19,7 +19,13 @@
 # sempre "source"ado (depois de g19_cfg.sh), nunca executado.  Só define
 # funções: nada roda no source.
 #
-# 2026.nov  mlabru  - is_image_invalid: além do tamanho, exige JPEG completo
+# 2026.nov  mlabru  - alerta com fonte explícita (resolve_alert_font_file,
+#                     build_alert_text_filter): o drawtext sem fontfile
+#                     dependia do fontconfig do ffmpeg do host.  Se o
+#                     drawtext falhar mesmo assim, publica o alerta sem
+#                     texto (GS_ALERT_FALLBACK_COLOR) em vez de nenhum;
+#                     MP4 + GIF gerados por encode_alert_video_pair
+#                   - is_image_invalid: além do tamanho, exige JPEG completo
 #                     (marcadores FF D8 no início e FF D9 no fim;
 #                     is_jpeg_complete) -- pega download/imagem truncados
 #                   - frames da animação por link simbólico em vez de cópia
@@ -907,21 +913,93 @@ update_idle_minutes_in_metrics()
 } # update_idle_minutes_in_metrics
 
 # -------------------------------------------------------------------------------------
-# gera um MP4 e um GIF pretos com o texto GS_ALERT_TEXT e os publica no lugar
-# da animação (os dois: o painel pode exibir qualquer um), para deixar claro
-# que as imagens estão desatualizadas.  Os dois são gerados em temporários e
-# só publicados (mv) se ambos deram certo: o painel nunca vê o alerta num
+# acha o arquivo de fonte do texto do alerta, nesta ordem:
+#   1. GS_ALERT_FONT_FILE, se definida e legível (se definida e ilegível,
+#      avisa no log e segue procurando)
+#   2. a fonte que o fc-match indicar para "DejaVu Sans:bold" (o fontconfig
+#      devolve a mais parecida que existir), se o fc-match existir
+#   3. o primeiro caminho legível de GS_ALERT_FONT_CANDIDATES
+#
+# uso: resolve_alert_font_file
+# retorno: imprime o caminho e retorna 0; retorna 1 se não achou nenhuma
+#
+resolve_alert_font_file()
+{
+    # 1. configurada
+    if [[ -n "${GS_ALERT_FONT_FILE}" ]]; then
+        if [[ -r "${GS_ALERT_FONT_FILE}" ]]; then
+            echo "${GS_ALERT_FONT_FILE}"
+            return 0
+        fi
+
+        log "[warn]: fonte do alerta ilegível: '${GS_ALERT_FONT_FILE}'; procurando outra"
+    fi
+
+    # 2. fontconfig
+    local ls_font_file=""
+    if command -v fc-match > /dev/null; then
+        ls_font_file="$(fc-match -f '%{file}' 'DejaVu Sans:bold' 2>/dev/null || true)"
+    fi
+
+    if [[ -n "${ls_font_file}" && -r "${ls_font_file}" ]]; then
+        echo "${ls_font_file}"
+        return 0
+    fi
+
+    # 3. caminhos comuns
+    local larr_candidates=()
+    IFS=':' read -r -a larr_candidates <<< "${GS_ALERT_FONT_CANDIDATES}"
+
+    for ls_font_file in "${larr_candidates[@]}"; do
+        if [[ -r "${ls_font_file}" ]]; then
+            echo "${ls_font_file}"
+            return 0
+        fi
+    done
+
+    return 1
+
+} # resolve_alert_font_file
+
+# -------------------------------------------------------------------------------------
+# monta o filtro drawtext do alerta: GS_ALERT_TEXT em branco, centralizado.
+# Com fonte, ela vai explícita (fontfile=); sem fonte, o drawtext usa a
+# padrão do fontconfig do ffmpeg -- se houver
+#
+# uso: build_alert_text_filter <arquivo de fonte ou "">
+# retorno: imprime o filtro
+#
+build_alert_text_filter()
+{
+    # parameters
+    local ls_font_file="$1"
+
+    local ls_font_option=""
+    if [[ -n "${ls_font_file}" ]]; then
+        ls_font_option="fontfile='${ls_font_file}':"
+    fi
+
+    echo "drawtext=${ls_font_option}text='${GS_ALERT_TEXT}':fontcolor=white:fontsize=40:x=(w-text_w)/2:y=(h-text_h)/2"
+
+} # build_alert_text_filter
+
+# -------------------------------------------------------------------------------------
+# gera um MP4 e um GIF de alerta (fundo de cor sólida + filtro de vídeo) e os
+# publica no lugar da animação.  Os dois são gerados em temporários e só
+# publicados (mv) se ambos deram certo: o painel nunca vê o alerta num
 # formato e a animação velha no outro por causa de uma falha do ffmpeg.
 #
-# uso: encode_unavailable_alert_video
+# uso: encode_alert_video_pair <cor de fundo> <filtro de vídeo>
 # retorno: 0 se publicou os dois, 1 se o ffmpeg falhou (nada é publicado)
 #
-encode_unavailable_alert_video()
+encode_alert_video_pair()
 {
-    # lavfi color: fundo preto gerado pelo próprio ffmpeg (sem imagem de entrada)
-    local ls_background="color=c=black:s=${GS_ALERT_SIZE}:d=${GI_ALERT_DURATION_SEC}"
-    # drawtext: texto branco centralizado
-    local ls_text_filter="drawtext=text='${GS_ALERT_TEXT}':fontcolor=white:fontsize=40:x=(w-text_w)/2:y=(h-text_h)/2"
+    # parameters
+    local ls_color="$1"
+    local ls_video_filter="$2"
+
+    # lavfi color: fundo gerado pelo próprio ffmpeg (sem imagem de entrada)
+    local ls_background="color=c=${ls_color}:s=${GS_ALERT_SIZE}:d=${GI_ALERT_DURATION_SEC}"
 
     local ls_temporary_mp4 ls_temporary_gif
     ls_temporary_mp4="$(build_temporary_output_path alert mp4)"
@@ -929,7 +1007,7 @@ encode_unavailable_alert_video()
 
     if ! ffmpeg -y -loglevel error \
                 -f lavfi -i "${ls_background}" \
-                -vf "${ls_text_filter}" \
+                -vf "${ls_video_filter}" \
                 -c:v libx264 -pix_fmt yuv420p \
                 "${ls_temporary_mp4}"; then
         log "[error]: ffmpeg falhou na geração do vídeo de alerta (MP4)"
@@ -940,7 +1018,7 @@ encode_unavailable_alert_video()
     # GIF a 1 quadro/s: a imagem é estática, mais quadros só aumentariam o arquivo
     if ! ffmpeg -y -loglevel error \
                 -f lavfi -i "${ls_background}:r=1" \
-                -vf "${ls_text_filter}" \
+                -vf "${ls_video_filter}" \
                 "${ls_temporary_gif}"; then
         log "[error]: ffmpeg falhou na geração do vídeo de alerta (GIF)"
         rm -f "${ls_temporary_mp4}" "${ls_temporary_gif}"
@@ -949,6 +1027,38 @@ encode_unavailable_alert_video()
 
     mv "${ls_temporary_mp4}" "${G19_OUT}/${GOES1913_MP4}"
     mv "${ls_temporary_gif}" "${G19_OUT}/${GOES1913_GIF}"
+
+} # encode_alert_video_pair
+
+# -------------------------------------------------------------------------------------
+# publica o alerta "sem dados" no lugar da animação (MP4 e GIF: o painel
+# pode exibir qualquer um), para deixar claro que as imagens estão
+# desatualizadas:
+#   1. fundo preto com o texto GS_ALERT_TEXT, na fonte de
+#      resolve_alert_font_file (sem fonte achada, tenta a padrão do ffmpeg)
+#   2. se isso falhar (ffmpeg sem drawtext/libfreetype, fonte ilegível),
+#      fundo GS_ALERT_FALLBACK_COLOR SEM texto: um alerta menos claro, mas
+#      ainda bem diferente da animação velha -- melhor que nenhum
+#
+# uso: encode_unavailable_alert_video
+# retorno: 0 se publicou um dos dois, 1 se nem o alerta sem texto saiu
+#
+encode_unavailable_alert_video()
+{
+    local ls_font_file
+    if ! ls_font_file="$(resolve_alert_font_file)"; then
+        log "[warn]: nenhuma fonte para o alerta; tentando a padrão do ffmpeg"
+        ls_font_file=""
+    fi
+
+    # 1. com texto
+    if encode_alert_video_pair black "$(build_alert_text_filter "${ls_font_file}")"; then
+        return 0
+    fi
+
+    # 2. sem texto ("null" = filtro que não faz nada)
+    log "[warn]: alerta com texto falhou (drawtext/fonte); publicando alerta sem texto (fundo ${GS_ALERT_FALLBACK_COLOR})"
+    encode_alert_video_pair "${GS_ALERT_FALLBACK_COLOR}" null
 
 } # encode_unavailable_alert_video
 
