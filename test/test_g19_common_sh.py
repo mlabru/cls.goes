@@ -18,6 +18,7 @@ import functools
 import http.server
 import json
 import os
+import re
 import threading
 import pathlib
 import shutil
@@ -35,8 +36,11 @@ MPTH_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 # sem bash/flock não há o que testar
 # conteúdo de uma imagem "válida" (>= GI_MIN_IMAGE_BYTES) e de uma corrompida
-MBY_VALID_IMAGE = b"x" * (100 * 1024)
-MBY_CORRUPTED_IMAGE = b"x" * (100 * 1024 - 1)
+# (um JPEG "completo" para is_jpeg_complete: FF D8 no início, FF D9 no fim)
+MBY_VALID_IMAGE = b"\xff\xd8" + b"x" * (100 * 1024 - 4) + b"\xff\xd9"
+MBY_CORRUPTED_IMAGE = b"\xff\xd8" + b"x" * (100 * 1024 - 5) + b"\xff\xd9"
+# do tamanho certo, mas truncado: sem o marcador final FF D9
+MBY_TRUNCATED_IMAGE = b"\xff\xd8" + b"x" * (200 * 1024)
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None or shutil.which("flock") is None,
                                 reason="bash/flock indisponíveis")
@@ -97,6 +101,20 @@ def silent_server_url():
     yield f"http://127.0.0.1:{lsock.getsockname()[1]}"
 
     lsock.close()
+
+# ─────────────────────────────────────────────────────────────────────────────────────
+def _serve_directory(fpth_directory: pathlib.Path) -> http.server.ThreadingHTTPServer:
+    """
+    serve um diretório por HTTP numa porta livre, numa thread (o chamador
+    encerra com shutdown())
+
+    :returns: o servidor (porta em server_address[1])
+    """
+    lcls_handler = functools.partial(http.server.SimpleHTTPRequestHandler,
+                                     directory=str(fpth_directory))
+    lsrv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), lcls_handler)
+    threading.Thread(target=lsrv.serve_forever, daemon=True).start()
+    return lsrv
 
 # sem ffmpeg (com drawtext) não há como gerar o vídeo de alerta
 needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg indisponível")
@@ -210,7 +228,12 @@ def test_update_idle_minutes_in_metrics_preserva_as_outras_chaves(tmp_path):
 
     llst_lines = lproc.stdout.splitlines()
     assert "frames=7" == llst_lines[0]
-    assert llst_lines[1].startswith("last_update=")
+    # last_update em UTC ISO 8601, legível por programa
+    lmatch = re.fullmatch(r"last_update=(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)", llst_lines[1])
+    assert lmatch, llst_lines[1]
+    ldt_update = datetime.datetime.strptime(lmatch[1], "%Y-%m-%dT%H:%M:%SZ") \
+                         .replace(tzinfo=datetime.timezone.utc)
+    assert abs(time.time() - ldt_update.timestamp()) < 60
     assert "idle_minutes=5" == llst_lines[2]
     assert 3 == len(llst_lines)
 
@@ -260,8 +283,9 @@ def test_alerta_substitui_mp4_e_gif_uma_vez_so(tmp_path):
     lpth_mp4.write_bytes(b"animacao velha")
     lpth_gif.write_bytes(b"animacao velha")
 
-    # sem GS_LAST_EVENT_FILE: nunca chegou imagem -> dados parados
-    lproc = _run_bash(tmp_path, 'check_data_staleness_and_alert; cat "${GS_ALERT_ACTIVE_FILE}"')
+    # última imagem em 1970 -> dados parados
+    lproc = _run_bash(tmp_path, 'echo 0 > "${GS_LAST_EVENT_FILE}"; '
+                                'check_data_staleness_and_alert; cat "${GS_ALERT_ACTIVE_FILE}"')
 
     assert 0 == lproc.returncode, lproc.stderr
     assert "1" == lproc.stdout.strip()
@@ -329,6 +353,11 @@ def test_g19_run_com_servidor_mudo_encerra_e_ainda_publica_alerta(tmp_path, sile
     ldct_env.update({"G19_PATH": str(tmp_path),
                      "REMOTE_URL": silent_server_url,
                      "GI_RUN_TIMEOUT_SEC": "2"})
+
+    # última imagem há muito tempo (sem o arquivo, a 1a execução daria carência)
+    lpth_state = _base_dir(tmp_path) / "state"
+    lpth_state.mkdir(parents=True)
+    (lpth_state / ".g19_last_event").write_text("0\n")
 
     lf_start = time.monotonic()
 
@@ -476,10 +505,7 @@ def test_g19_check_le_status_por_url(tmp_path):
     lpth_status = _write_status(tmp_path, fv_alert=True)
 
     # serve o diretório de saída por HTTP, como o painel faria
-    lcls_handler = functools.partial(http.server.SimpleHTTPRequestHandler,
-                                     directory=str(lpth_status.parent))
-    lsrv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), lcls_handler)
-    threading.Thread(target=lsrv.serve_forever, daemon=True).start()
+    lsrv = _serve_directory(lpth_status.parent)
 
     try:
         ls_url = f"http://127.0.0.1:{lsrv.server_address[1]}"
@@ -534,5 +560,134 @@ def test_animacao_reduzida_a_gi_animation_width(tmp_path, fi_width, ftpl_expecte
     assert ftpl_expected == _probe_size(lpth_out / "goes1913.mp4")
     assert ftpl_expected == _probe_size(lpth_out / "goes1913.gif")
 
+
+# ─────────────────────────────────────────────────────────────────────────────────────
+# pendências menores: JPEG completo, links, primeira execução
+# ─────────────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("fby_content, fv_invalid",
+                         [(MBY_VALID_IMAGE, False),
+                          (MBY_CORRUPTED_IMAGE, True),                    # pequena demais
+                          (MBY_TRUNCATED_IMAGE, True),                    # sem FF D9 no fim
+                          (b"x" * 2 + MBY_VALID_IMAGE[2:], True),         # sem FF D8 no início
+                          (None, True)],                                  # não existe
+                         ids=["valida", "pequena", "truncada", "sem_soi", "ausente"])
+def test_is_image_invalid(tmp_path, fby_content, fv_invalid):
+    lpth_image = tmp_path / "S11161213_202611080100.jpg"
+    if fby_content is not None:
+        lpth_image.write_bytes(fby_content)
+
+    lproc = _run_bash(tmp_path, f'is_image_invalid "{lpth_image}" && echo invalida || echo valida')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert ("invalida" if fv_invalid else "valida") == lproc.stdout.strip()
+
+def test_list_frames_for_animation_ignora_jpeg_truncado(tmp_path):
+    lpth_raw = _raw_dir(tmp_path)
+    lpth_raw.mkdir(parents=True)
+
+    for ls_name, lby_content, li_mtime in [("a.jpg", MBY_VALID_IMAGE, 100),
+                                           ("b.jpg", MBY_TRUNCATED_IMAGE, 200)]:
+        lpth_frame = lpth_raw / ls_name
+        lpth_frame.write_bytes(lby_content)
+        os.utime(lpth_frame, (li_mtime, li_mtime))
+
+    lproc = _run_bash(tmp_path, "list_frames_for_animation")
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert ["a.jpg"] == [pathlib.Path(ls).name for ls in lproc.stdout.split()]
+
+def test_download_new_files_descarta_jpeg_truncado(tmp_path):
+    # índice remoto falso no mês corrente (UTC), com uma imagem boa e uma truncada
+    lpth_remote = tmp_path / "remote"
+    lpth_month = lpth_remote / datetime.datetime.now(datetime.timezone.utc).strftime("%Y/%m")
+    lpth_month.mkdir(parents=True)
+    (lpth_month / "S11161213_202611080100.jpg").write_bytes(MBY_VALID_IMAGE)
+    (lpth_month / "S11161213_202611080110.jpg").write_bytes(MBY_TRUNCATED_IMAGE)
+
+    lsrv = _serve_directory(lpth_remote)
+
+    try:
+        lproc = _run_bash(tmp_path / "app",
+                          f'REMOTE_URL=http://127.0.0.1:{lsrv.server_address[1]}; '
+                          f'download_new_files; echo "novas=${{GI_NEW_FILE_COUNT}}"')
+    finally:
+        lsrv.shutdown()
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert "novas=1" == lproc.stdout.strip().splitlines()[-1]
+    assert "JPEG incompleto" in lproc.stderr
+
+    # só a boa chegou a raw/ (sem sobra do download descartado)
+    assert ["S11161213_202611080100.jpg"] == \
+           sorted(lpth.name for lpth in _raw_dir(tmp_path / "app").iterdir())
+
+def test_link_frames_to_numbered_sequence_cria_links(tmp_path):
+    lpth_raw = _raw_dir(tmp_path)
+    lpth_raw.mkdir(parents=True)
+    larr_frames = []
+    for li in range(3):
+        lpth_frame = lpth_raw / f"S11161213_20261108010{li}.jpg"
+        lpth_frame.write_bytes(MBY_VALID_IMAGE)
+        larr_frames.append(str(lpth_frame))
+
+    # o primeiro some antes da sequência: os outros fecham a numeração
+    lproc = _run_bash(tmp_path, f'touch "${{G19_TEMP}}/frame_009.jpg"; '
+                                f'rm "{larr_frames[0]}"; '
+                                f'link_frames_to_numbered_sequence ' + " ".join(f'"{ls}"' for ls in larr_frames) +
+                                '; echo "ligados=${GI_LINKED_FRAME_COUNT}"')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert "ligados=2" == lproc.stdout.strip()
+
+    lpth_temp = _base_dir(tmp_path) / "temp"
+    # a sequência anterior (frame_009) foi apagada
+    assert ["frame_000.jpg", "frame_001.jpg"] == sorted(lpth.name for lpth in lpth_temp.iterdir())
+    for li, lpth_link in enumerate(sorted(lpth_temp.iterdir())):
+        assert lpth_link.is_symlink()
+        assert larr_frames[li + 1] == os.readlink(lpth_link)
+
+def test_falha_no_link_aborta_a_animacao_sem_chamar_o_ffmpeg(tmp_path):
+    lpth_raw = _raw_dir(tmp_path)
+    lpth_raw.mkdir(parents=True)
+    (lpth_raw / "S11161213_202611080100.jpg").write_bytes(MBY_VALID_IMAGE)
+
+    # "ln" falha; o "if !" do chamador desliga o set -e, como em produção
+    lproc = _run_bash(tmp_path, 'ln() { return 1; }; '
+                                'ffmpeg() { echo ffmpeg-chamado; }; '
+                                'if ! encode_animation_from_newest_frames; then echo falhou; fi')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert "falhou" == lproc.stdout.strip()
+    assert "sequência de frames incompleta" in lproc.stderr
+
+@needs_ffmpeg
+def test_gif_nao_deixa_a_paleta_em_temp(tmp_path):
+    lpth_raw = _raw_dir(tmp_path)
+    lpth_raw.mkdir(parents=True)
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi",
+                    "-i", "testsrc=size=64x48:rate=1", "-frames:v", "1",
+                    str(lpth_raw / "S11161213_202611080100.jpg")], check=True)
+
+    lproc = _run_bash(tmp_path, 'GI_MIN_IMAGE_BYTES=0; encode_animation_from_newest_frames')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert not (_base_dir(tmp_path) / "temp" / "palette.png").exists()
+    assert (_base_dir(tmp_path) / "output" / "goes1913.gif").is_file()
+
+def test_primeira_execucao_nao_publica_alerta(tmp_path):
+    # sem GS_LAST_EVENT_FILE (máquina nova): a contagem começa agora
+    lproc = _run_bash(tmp_path, 'ffmpeg() { echo ffmpeg-chamado; return 1; }; '
+                                'check_data_staleness_and_alert; '
+                                'cat "${GS_LAST_EVENT_FILE}"; '
+                                'read_state_file_or_zero "${GS_ALERT_ACTIVE_FILE}"')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert "primeira execução" in lproc.stderr
+
+    llst_lines = lproc.stdout.split()
+    assert "ffmpeg-chamado" not in llst_lines
+    assert abs(time.time() - int(llst_lines[0])) < 60
+    assert "0" == llst_lines[1]
 
 # < the end >──────────────────────────────────────────────────────────────────────────

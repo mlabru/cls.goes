@@ -19,7 +19,20 @@
 # sempre "source"ado (depois de g19_cfg.sh), nunca executado.  Só define
 # funções: nada roda no source.
 #
-# 2026.nov  mlabru  - etapa 5, status: write_status_file publica
+# 2026.nov  mlabru  - is_image_invalid: além do tamanho, exige JPEG completo
+#                     (marcadores FF D8 no início e FF D9 no fim;
+#                     is_jpeg_complete) -- pega download/imagem truncados
+#                   - frames da animação por link simbólico em vez de cópia
+#                     (link_frames_to_numbered_sequence, antes
+#                     copy_frames_...; GI_LINKED_FRAME_COUNT, antes
+#                     GI_COPIED_...), com falha tratada explicitamente (roda
+#                     sob "if !", sem "set -e"); palette.png apagada depois
+#                     do GIF
+#                   - last_update= das métricas em UTC ISO 8601 (era a
+#                     data local, no locale do sistema)
+#                   - initialize_last_event_if_missing: a primeira execução
+#                     não publica mais o alerta na hora
+#                   - etapa 5, status: write_status_file publica
 #                     GOES1913_STATUS (JSON) a cada execução, para o painel
 #                     detectar o próprio pipeline parado
 #                   - animação reduzida a GI_ANIMATION_WIDTH
@@ -70,9 +83,9 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cls_common.sh"
 # o número pelo stdout com $(download_new_files)
 declare -gi GI_NEW_FILE_COUNT=0
 
-# quantidade de frames copiados na última chamada de
-# copy_frames_to_numbered_sequence (mesmo motivo de GI_NEW_FILE_COUNT)
-declare -gi GI_COPIED_FRAME_COUNT=0
+# quantidade de frames ligados na última chamada de
+# link_frames_to_numbered_sequence (mesmo motivo de GI_NEW_FILE_COUNT)
+declare -gi GI_LINKED_FRAME_COUNT=0
 
 # ═════════════════════════════════════════════════════════════════════════════════════
 # utilitários gerais
@@ -327,11 +340,68 @@ is_image_too_small()
 } # is_image_too_small
 
 # -------------------------------------------------------------------------------------
+# imprime os <n> bytes do início ("head") ou do fim ("tail") de um arquivo,
+# em hexadecimal minúsculo e sem espaços (ex.: "ffd8")
+#
+# uso: read_hex_bytes <head|tail> <n> <arquivo>
+# retorno: imprime os bytes (vazio se o arquivo não existe)
+#
+read_hex_bytes()
+{
+    # parameters
+    local ls_side="$1"
+    local li_count="$2"
+    local ls_file_path="$3"
+
+    "${ls_side}" -c "${li_count}" "${ls_file_path}" 2>/dev/null | od -An -tx1 | tr -d ' \n'
+
+} # read_hex_bytes
+
+# -------------------------------------------------------------------------------------
+# um JPEG completo começa com o marcador SOI (FF D8) e termina com o EOI
+# (FF D9).  Um download truncado ou uma imagem cortada pelo INPE perde o
+# EOI -- mesmo que ainda tenha mais que GI_MIN_IMAGE_BYTES
+#
+# uso: is_jpeg_complete <caminho da imagem>
+# retorno: 0 se tem os dois marcadores, 1 caso contrário
+#
+is_jpeg_complete()
+{
+    # parameters
+    local ls_image_path="$1"
+
+    [[ "$(read_hex_bytes head 2 "${ls_image_path}")" == "ffd8" ]] && \
+    [[ "$(read_hex_bytes tail 2 "${ls_image_path}")" == "ffd9" ]]
+
+} # is_jpeg_complete
+
+# -------------------------------------------------------------------------------------
+# uma imagem é inválida (corrompida) se for pequena demais (ver
+# is_image_too_small) ou não for um JPEG completo (ver is_jpeg_complete).
+# É o critério usado no download e na escolha dos frames da animação
+#
+# uso: is_image_invalid <caminho da imagem>
+# retorno: 0 se a imagem é inválida, 1 se é válida
+#
+is_image_invalid()
+{
+    # parameters
+    local ls_image_path="$1"
+
+    if is_image_too_small "${ls_image_path}"; then
+        return 0
+    fi
+
+    ! is_jpeg_complete "${ls_image_path}"
+
+} # is_image_invalid
+
+# -------------------------------------------------------------------------------------
 # baixa uma imagem para G19_RAW.  O download vai primeiro para um arquivo
 # oculto ".tmp_<nome>" na MESMA pasta e só depois é renomeado: o rename é
 # atômico, então nenhum leitor (o encoder, uma cópia manual) enxerga uma
 # imagem pela metade, e um download interrompido não deixa lixo com nome
-# de imagem válida.  Uma imagem corrompida (ver is_image_too_small) é
+# de imagem válida.  Uma imagem corrompida (ver is_image_invalid) é
 # descartada: como não fica em G19_RAW, é baixada de novo na rodada
 # seguinte, caso o INPE a republique íntegra
 #
@@ -358,8 +428,8 @@ download_one_file()
         return 1
     fi
 
-    if is_image_too_small "${ls_temporary_path}"; then
-        log "[warn]: ${ls_file_name} corrompida (menor que ${GI_MIN_IMAGE_BYTES} bytes), descartada"
+    if is_image_invalid "${ls_temporary_path}"; then
+        log "[warn]: ${ls_file_name} corrompida (menor que ${GI_MIN_IMAGE_BYTES} bytes ou JPEG incompleto), descartada"
         rm -f "${ls_temporary_path}"
         return 1
     fi
@@ -507,7 +577,7 @@ apply_retention_policy()
 # -------------------------------------------------------------------------------------
 # lista as GI_MAX_FILES imagens mais recentes de G19_RAW, da mais ANTIGA para
 # a mais nova (a ordem em que aparecem na animação).  Imagens corrompidas
-# (ver is_image_too_small) ficam de fora
+# (ver is_image_invalid) ficam de fora
 #
 # uso: list_frames_for_animation
 # retorno: imprime um caminho por linha
@@ -519,7 +589,7 @@ list_frames_for_animation()
 
     # as N mais novas válidas...
     while IFS= read -r ls_frame_path; do
-        if is_image_too_small "${ls_frame_path}"; then
+        if is_image_invalid "${ls_frame_path}"; then
             log "[warn]: ignorando imagem corrompida: ${ls_frame_path}"
             continue
         fi
@@ -536,34 +606,44 @@ list_frames_for_animation()
 } # list_frames_for_animation
 
 # -------------------------------------------------------------------------------------
-# copia as imagens recebidas para G19_TEMP como frame_000.jpg,
-# frame_001.jpg, ... -- o ffmpeg lê uma sequência numerada com o padrão
-# "frame_%03d.jpg".  Os frames da animação anterior são apagados antes.
+# cria em G19_TEMP links simbólicos frame_000.jpg, frame_001.jpg, ... para
+# as imagens recebidas -- o ffmpeg lê uma sequência numerada com o padrão
+# "frame_%03d.jpg".  Link e não cópia: copiar ~2,7 MB por imagem a cada
+# encode não serve para nada (tudo é sequencial: a retenção não apaga uma
+# imagem durante o encode).  Os frames da animação anterior são apagados
+# antes.  Uma falha é tratada aqui mesmo, sem contar com o "set -e": esta
+# função roda dentro de um "if !" (onde o bash o desliga), e um link
+# faltando no meio cortaria a sequência do ffmpeg sem aviso nenhum
 #
-# uso: copy_frames_to_numbered_sequence <imagem> [imagem...]
-# retorno: a quantidade copiada fica na global GI_COPIED_FRAME_COUNT
+# uso: link_frames_to_numbered_sequence <imagem> [imagem...]
+# retorno: 0 se ligou todas as que existiam, 1 se algum link falhou; a
+#          quantidade ligada fica na global GI_LINKED_FRAME_COUNT
 #
-copy_frames_to_numbered_sequence()
+link_frames_to_numbered_sequence()
 {
-    GI_COPIED_FRAME_COUNT=0
+    GI_LINKED_FRAME_COUNT=0
 
     rm -f "${G19_TEMP}"/*."${GS_IMG_EXT}"
 
     local ls_frame_path ls_frame_number
     for ls_frame_path in "$@"; do
-        # a retenção pode ter apagado a imagem depois da listagem
+        # a imagem pode ter sido apagada (à mão) depois da listagem
         if [[ ! -f "${ls_frame_path}" ]]; then
             continue
         fi
 
         # 0 -> "000", 1 -> "001", ...
-        printf -v ls_frame_number "%03d" "${GI_COPIED_FRAME_COUNT}"
-        cp "${ls_frame_path}" "${G19_TEMP}/frame_${ls_frame_number}.${GS_IMG_EXT}"
+        printf -v ls_frame_number "%03d" "${GI_LINKED_FRAME_COUNT}"
 
-        GI_COPIED_FRAME_COUNT+=1
+        if ! ln -sf "${ls_frame_path}" "${G19_TEMP}/frame_${ls_frame_number}.${GS_IMG_EXT}"; then
+            log "[error]: falha ao ligar ${ls_frame_path} em ${G19_TEMP}"
+            return 1
+        fi
+
+        GI_LINKED_FRAME_COUNT+=1
     done
 
-} # copy_frames_to_numbered_sequence
+} # link_frames_to_numbered_sequence
 
 # -------------------------------------------------------------------------------------
 # monta o filtro do ffmpeg que reduz os quadros a GI_ANIMATION_WIDTH de
@@ -651,9 +731,12 @@ encode_gif_from_sequence()
                 -filter_complex "${ls_scale_filter}[x];[x][1:v]paletteuse" \
                 "${ls_temporary_gif}"; then
         log "[error]: ffmpeg falhou na geração do GIF"
-        rm -f "${ls_temporary_gif}"
+        rm -f "${ls_temporary_gif}" "${ls_palette_path}"
         return 1
     fi
+
+    # a paleta só serve para este GIF
+    rm -f "${ls_palette_path}"
 
     mv "${ls_temporary_gif}" "${G19_OUT}/${GOES1913_GIF}"
 
@@ -675,7 +758,9 @@ mark_alert_inactive()
 # -------------------------------------------------------------------------------------
 # substitui o arquivo de métricas pelo resultado da última animação
 # (frames=, last_update=).  O idle_minutes= some por um instante: o watchdog,
-# que roda logo depois na mesma execução, o recoloca.
+# que roda logo depois na mesma execução, o recoloca.  last_update é UTC ISO
+# 8601 (2026-11-08T02:30:00Z), legível por programa e igual em qualquer
+# locale/fuso
 #
 # uso: write_animation_metrics <quantidade de frames>
 #
@@ -685,7 +770,8 @@ write_animation_metrics()
     local li_frame_count="$1"
 
     write_file_atomically "${G19_METRICS}" \
-                          "$(printf 'frames=%s\nlast_update=%s' "${li_frame_count}" "$(date)")"
+                          "$(printf 'frames=%s\nlast_update=%s' "${li_frame_count}" \
+                                    "$(format_epoch_as_utc_iso "$(date +%s)")")"
 
 } # write_animation_metrics
 
@@ -693,7 +779,7 @@ write_animation_metrics()
 # gera e publica a animação (MP4 + GIF) com as GI_MAX_FILES imagens mais
 # recentes de G19_RAW.  Fluxo:
 #   1. lista as imagens (ver list_frames_for_animation)
-#   2. copia para a sequência numerada em G19_TEMP
+#   2. liga (link simbólico) na sequência numerada em G19_TEMP
 #   3. gera o MP4 e, se deu certo, grava as métricas
 #   4. gera o GIF (independente do MP4: uma falha não impede a outra)
 #
@@ -712,10 +798,13 @@ encode_animation_from_newest_frames()
         return 1
     fi
 
-    copy_frames_to_numbered_sequence "${larr_frames[@]}"
+    if ! link_frames_to_numbered_sequence "${larr_frames[@]}"; then
+        log "[error]: sequência de frames incompleta; animação não gerada."
+        return 1
+    fi
 
-    if (( GI_COPIED_FRAME_COUNT == 0 )); then
-        log "[warn]: as imagens listadas sumiram antes da cópia; animação não gerada."
+    if (( GI_LINKED_FRAME_COUNT == 0 )); then
+        log "[warn]: as imagens listadas sumiram antes da sequência; animação não gerada."
         return 1
     fi
 
@@ -724,7 +813,7 @@ encode_animation_from_newest_frames()
     local ls_published=false
 
     if encode_mp4_from_sequence; then
-        write_animation_metrics "${GI_COPIED_FRAME_COUNT}"
+        write_animation_metrics "${GI_LINKED_FRAME_COUNT}"
         ls_published=true
     else
         li_rc=1
@@ -742,7 +831,7 @@ encode_animation_from_newest_frames()
         mark_alert_inactive
     fi
 
-    log "[info]: animação concluída (${GI_COPIED_FRAME_COUNT} frames)."
+    log "[info]: animação concluída (${GI_LINKED_FRAME_COUNT} frames)."
 
     return "${li_rc}"
 
@@ -751,6 +840,28 @@ encode_animation_from_newest_frames()
 # ═════════════════════════════════════════════════════════════════════════════════════
 # etapa 4: watchdog (dados parados)
 # ═════════════════════════════════════════════════════════════════════════════════════
+
+# -------------------------------------------------------------------------------------
+# na primeira execução numa máquina nova (sem GS_LAST_EVENT_FILE), começa a
+# contar a partir de agora.  Sem isso, a ausência do arquivo valeria como
+# "última imagem em 1970" e o alerta sairia na hora, antes de o pipeline ter
+# tido a chance de baixar qualquer coisa.  Se o feed estiver mesmo fora, o
+# alerta sai depois de GI_TIMEOUT_MIN, como em qualquer parada.  Com o
+# arquivo presente (mesmo antigo, ex.: máquina religada depois de horas),
+# nada muda: os dados estão de fato parados
+#
+# uso: initialize_last_event_if_missing
+#
+initialize_last_event_if_missing()
+{
+    if [[ -f "${GS_LAST_EVENT_FILE}" ]]; then
+        return 0
+    fi
+
+    log "[info]: primeira execução: contagem do watchdog começa agora."
+    write_file_atomically "${GS_LAST_EVENT_FILE}" "$(date +%s)"
+
+} # initialize_last_event_if_missing
 
 # -------------------------------------------------------------------------------------
 # calcula há quantos minutos nenhuma imagem nova chega (desde o horário
@@ -843,6 +954,7 @@ encode_unavailable_alert_video()
 
 # -------------------------------------------------------------------------------------
 # uma verificação do watchdog:
+#   0. primeira execução: começa a contar agora (initialize_last_event_if_missing)
 #   1. calcula há quantos minutos não chega imagem e grava em idle_minutes=
 #   2. dados recentes -> termina
 #   3. alerta já publicado -> termina (não recodifica a cada execução)
@@ -857,6 +969,8 @@ encode_unavailable_alert_video()
 #
 check_data_staleness_and_alert()
 {
+    initialize_last_event_if_missing
+
     local li_idle_minutes
     li_idle_minutes="$(compute_idle_minutes)"
 
