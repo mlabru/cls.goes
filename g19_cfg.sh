@@ -11,7 +11,11 @@
 # todo caminho deriva de G19_PATH, que pode ser sobreposto pelo ambiente
 # (ex.: G19_PATH=/tmp/g19 bash g19_run.sh) para testar sem tocar na produção.
 #
-# 2026.nov  mlabru  - timeouts: GI_CURL_CONNECT_TIMEOUT_SEC,
+# 2026.nov  mlabru  - GOES1913_STATUS e GI_STATUS_MAX_AGE_MIN (status do
+#                     pipeline para o painel / g19_check.sh)
+#                   - GI_ANIMATION_WIDTH e GI_MP4_CRF: animação na metade
+#                     da largura (saídas ~4x menores)
+#                   - timeouts: GI_CURL_CONNECT_TIMEOUT_SEC,
 #                     GI_LIST_MAX_TIME_SEC (índice remoto) e
 #                     GI_RUN_TIMEOUT_SEC/GI_RUN_KILL_AFTER_SEC (etapas de
 #                     trabalho de uma execução)
@@ -82,6 +86,9 @@ G19_LOG_ERR="${G19_LOGS}/goes1913.err"
 GOES1913_GIF="goes1913.gif"
 # nome do MP4 de saída (dentro de G19_OUT)
 GOES1913_MP4="goes1913.mp4"
+# nome do status (JSON, dentro de G19_OUT), reescrito a cada execução: é por
+# ele que o painel (ou g19_check.sh) sabe se o pipeline está vivo
+GOES1913_STATUS="goes1913_status.json"
 
 # epoch (segundos) da última imagem nova baixada -- base do watchdog
 GS_LAST_EVENT_FILE="${G19_STATE}/.g19_last_event"
@@ -134,6 +141,19 @@ GI_RUN_KILL_AFTER_SEC=30
 
 # quadros por segundo da animação (GIF e MP4)
 GI_ANIMATION_FPS=2
+
+# largura (px, PAR: o yuv420p do MP4 exige) da animação publicada; a altura
+# segue a proporção.  Nunca amplia: imagem mais estreita fica como está.  As
+# imagens do INPE têm 2192x2320: na metade, o GIF de 10 quadros cai de ~33
+# para ~9 MB e o MP4 de ~12 para ~3 MB
+GI_ANIMATION_WIDTH=1096
+# qualidade do MP4 (libx264 -crf): menor = melhor e maior; 23 é o padrão
+GI_MP4_CRF=23
+
+# idade máxima (min) do status (GOES1913_STATUS) para g19_check.sh considerar
+# o pipeline vivo: duas rodadas do cron (20 min) e uma folga.  Pode ser
+# sobreposto pelo ambiente
+GI_STATUS_MAX_AGE_MIN="${GI_STATUS_MAX_AGE_MIN:-25}"
 
 # texto, tamanho e duração (segundos) do vídeo de alerta "sem dados"
 GS_ALERT_TEXT="IMAGEM GOES-19 INDISPONIVEL"

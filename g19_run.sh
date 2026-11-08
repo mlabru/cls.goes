@@ -16,13 +16,20 @@
 #   novas do INPE, aplica a retenção e, só se chegou imagem nova, regera
 #   MP4 e GIF
 # - sempre, mesmo se o filho falhou ou travou: verifica se os dados pararam
-#   e, se sim, publica o vídeo de alerta
+#   e, se sim, publica o vídeo de alerta; depois publica o status
+#   (goes1913_status.json) que o painel usa para detectar o pipeline parado
+#   (ver g19_check.sh)
 # toda a lógica de cada etapa está em g19_common.sh.
 #
-# crontab sugerido (o INPE publica a cada 10 min):
-#   */10 * * * * /home/<usuário>/Public/g19_run.sh > /dev/null 2>&1
+# crontab sugerido (o INPE publica a cada 10 min, alguns minutos depois do
+# horário nominal da imagem: rodar em :03, :13, ... pega a imagem do ciclo
+# corrente em vez da do anterior.  Ajuste o 3 ao atraso observado no log):
+#   3-59/10 * * * * /home/<usuário>/Public/g19_run.sh > /dev/null 2>&1
 #
-# 2026.nov  mlabru  - corrigido: um curl/ffmpeg travado ou um erro sob
+# 2026.nov  mlabru  - passo 5: write_status_file (status para o painel)
+#                   - crontab sugerido defasado (3-59/10): com */10 cada
+#                     imagem chegava ~10 min atrasada
+#                   - corrigido: um curl/ffmpeg travado ou um erro sob
 #                     "set -e" antes do fim impedia o watchdog, e o painel
 #                     seguia com a animação velha sem alerta.  As etapas de
 #                     trabalho rodam agora num filho sob "timeout"
@@ -137,6 +144,7 @@ run_work_stages_with_timeout()
 #   3. etapas de trabalho, num filho com tempo limitado
 #   4. SEMPRE: verifica se os dados pararam (e publica o alerta, se for o
 #      caso), mesmo que as etapas de trabalho tenham falhado ou travado
+#   5. SEMPRE: publica o status da execução (GOES1913_STATUS) para o painel
 #
 # com --work (uso interno, só por run_work_stages_with_timeout), roda só as
 # etapas de trabalho, sob a trava já obtida pelo pai.
@@ -168,6 +176,9 @@ main()
 
     # 4. watchdog
     check_data_staleness_and_alert
+
+    # 5. status para o painel (por último: reflete o alerta desta execução)
+    write_status_file "${li_rc}"
 
     log "[info]: execução GOES-19 concluída (status ${li_rc})."
 

@@ -13,11 +13,19 @@
 # 3. animação   -- encode_animation_from_newest_frames: gera MP4 e GIF
 # 4. watchdog   -- check_data_staleness_and_alert: publica um vídeo de
 #                  alerta se o INPE parar de publicar
+# 5. status     -- write_status_file: publica o status da execução (JSON)
+#                  para o painel detectar o próprio pipeline parado
 #
 # sempre "source"ado (depois de g19_cfg.sh), nunca executado.  Só define
 # funções: nada roda no source.
 #
-# 2026.nov  mlabru  - corrigido: o mês do diretório remoto era o da hora
+# 2026.nov  mlabru  - etapa 5, status: write_status_file publica
+#                     GOES1913_STATUS (JSON) a cada execução, para o painel
+#                     detectar o próprio pipeline parado
+#                   - animação reduzida a GI_ANIMATION_WIDTH
+#                     (build_scale_filter) e MP4 com -crf GI_MP4_CRF; o
+#                     "scale=iw:-1" do GIF não reduzia nada
+#                   - corrigido: o mês do diretório remoto era o da hora
 #                     local; agora é o de UTC, como os nomes das imagens
 #                   - timeouts no curl do índice remoto (um servidor mudo
 #                     prendia a execução e a trava para sempre)
@@ -558,6 +566,20 @@ copy_frames_to_numbered_sequence()
 } # copy_frames_to_numbered_sequence
 
 # -------------------------------------------------------------------------------------
+# monta o filtro do ffmpeg que reduz os quadros a GI_ANIMATION_WIDTH de
+# largura, sem nunca ampliar (min com a largura original).  h=-2: altura
+# proporcional, arredondada para par (exigido pelo yuv420p do MP4)
+#
+# uso: build_scale_filter
+# retorno: imprime o filtro
+#
+build_scale_filter()
+{
+    echo "scale=w='min(${GI_ANIMATION_WIDTH},iw)':h=-2:flags=lanczos"
+
+} # build_scale_filter
+
+# -------------------------------------------------------------------------------------
 # gera o MP4 a partir da sequência de G19_TEMP e o publica em G19_OUT.  O
 # ffmpeg escreve num temporário e só o "mv" final substitui o MP4 publicado:
 # o painel nunca lê um vídeo pela metade, e um erro não apaga o anterior
@@ -570,13 +592,17 @@ encode_mp4_from_sequence()
     local ls_temporary_mp4
     ls_temporary_mp4="$(build_temporary_output_path animation mp4)"
 
+    # scale: reduz a GI_ANIMATION_WIDTH (ver build_scale_filter)
     # libx264 + yuv420p: compatível com qualquer navegador
+    # -crf: qualidade (GI_MP4_CRF)
     # +faststart: o vídeo começa a tocar antes de baixar inteiro
     # -vsync cfr: taxa de quadros constante
     if ! ffmpeg -y -loglevel error \
                 -framerate "${GI_ANIMATION_FPS}" \
                 -i "${G19_TEMP}/frame_%03d.${GS_IMG_EXT}" \
+                -vf "$(build_scale_filter)" \
                 -c:v libx264 \
+                -crf "${GI_MP4_CRF}" \
                 -pix_fmt yuv420p \
                 -movflags +faststart \
                 -vsync cfr \
@@ -603,13 +629,15 @@ encode_mp4_from_sequence()
 encode_gif_from_sequence()
 {
     local ls_palette_path="${G19_TEMP}/palette.png"
-    local ls_temporary_gif
+    local ls_scale_filter ls_temporary_gif
+    ls_scale_filter="$(build_scale_filter)"
     ls_temporary_gif="$(build_temporary_output_path animation gif)"
 
+    # a paleta é calculada sobre os quadros JÁ reduzidos, como serão usados
     if ! ffmpeg -y -loglevel error \
                 -framerate "${GI_ANIMATION_FPS}" \
                 -i "${G19_TEMP}/frame_%03d.${GS_IMG_EXT}" \
-                -vf "scale=iw:-1:flags=lanczos,palettegen" \
+                -vf "${ls_scale_filter},palettegen" \
                 "${ls_palette_path}"; then
         log "[error]: ffmpeg falhou na geração da paleta do GIF"
         rm -f "${ls_temporary_gif}"
@@ -620,7 +648,7 @@ encode_gif_from_sequence()
                 -framerate "${GI_ANIMATION_FPS}" \
                 -i "${G19_TEMP}/frame_%03d.${GS_IMG_EXT}" \
                 -i "${ls_palette_path}" \
-                -filter_complex "scale=iw:-1:flags=lanczos[x];[x][1:v]paletteuse" \
+                -filter_complex "${ls_scale_filter}[x];[x][1:v]paletteuse" \
                 "${ls_temporary_gif}"; then
         log "[error]: ffmpeg falhou na geração do GIF"
         rm -f "${ls_temporary_gif}"
@@ -849,5 +877,83 @@ check_data_staleness_and_alert()
     fi
 
 } # check_data_staleness_and_alert
+
+# ═════════════════════════════════════════════════════════════════════════════════════
+# etapa 5: status (para o painel)
+# ═════════════════════════════════════════════════════════════════════════════════════
+
+# -------------------------------------------------------------------------------------
+# converte um epoch em data UTC ISO 8601 (2026-11-08T02:30:00Z)
+#
+# uso: format_epoch_as_utc_iso <epoch>
+# retorno: imprime a data
+#
+format_epoch_as_utc_iso()
+{
+    # parameters
+    local li_epoch="$1"
+
+    date -u -d "@${li_epoch}" +%Y-%m-%dT%H:%M:%SZ
+
+} # format_epoch_as_utc_iso
+
+# -------------------------------------------------------------------------------------
+# publica em G19_OUT o status desta execução (GOES1913_STATUS), em JSON, ao
+# lado do MP4 e do GIF.  É reescrito a CADA execução, haja imagem nova ou
+# não: se "generated_epoch" envelhecer, o próprio pipeline parou (cron fora,
+# host desligado, trava presa) -- situação que o watchdog, rodando dentro do
+# pipeline, não tem como alertar.  Quem decide é o leitor (painel,
+# g19_check.sh).  Campos:
+#   generated_utc/_epoch     -- quando esta execução terminou
+#   newest_frame_utc/_epoch  -- captura da imagem mais nova em G19_RAW (null
+#                               se não há nenhuma)
+#   idle_minutes             -- minutos sem imagem nova (ver watchdog)
+#   alert_active             -- o vídeo de alerta está publicado
+#   work_status              -- status das etapas de trabalho (0 = ok,
+#                               124/137 = tempo esgotado)
+#
+# uso: write_status_file <status das etapas de trabalho>
+#
+write_status_file()
+{
+    # parameters
+    local li_work_status="$1"
+
+    local li_now_epoch
+    li_now_epoch="$(date +%s)"
+
+    # imagem mais nova: o mtime é o horário de captura (ver
+    # set_mtime_from_filename_timestamp).  mapfile em vez de "| head": o
+    # head fecharia o pipe antes do fim e o pipefail acusaria erro
+    local larr_frames=()
+    mapfile -t larr_frames < <(list_local_frames_newest_first)
+
+    local ls_newest_frame_epoch="null" ls_newest_frame_utc="null"
+    if (( ${#larr_frames[@]} > 0 )); then
+        ls_newest_frame_epoch="$(stat -c %Y "${larr_frames[0]}")"
+        ls_newest_frame_utc="\"$(format_epoch_as_utc_iso "${ls_newest_frame_epoch}")\""
+    fi
+
+    local ls_alert_active=false
+    if [[ "$(read_state_file_or_zero "${GS_ALERT_ACTIVE_FILE}")" == "1" ]]; then
+        ls_alert_active=true
+    fi
+
+    local li_idle_minutes
+    li_idle_minutes="$(compute_idle_minutes)"
+
+    write_file_atomically "${G19_OUT}/${GOES1913_STATUS}" "$(printf '{
+  "generated_utc": "%s",
+  "generated_epoch": %s,
+  "newest_frame_utc": %s,
+  "newest_frame_epoch": %s,
+  "idle_minutes": %s,
+  "alert_active": %s,
+  "work_status": %s
+}' "$(format_epoch_as_utc_iso "${li_now_epoch}")" "${li_now_epoch}" \
+   "${ls_newest_frame_utc}" "${ls_newest_frame_epoch}" \
+   "${li_idle_minutes}" "${ls_alert_active}" "${li_work_status}")"
+
+} # write_status_file
 
 # < the end >--------------------------------------------------------------------------

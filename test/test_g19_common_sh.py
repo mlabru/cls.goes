@@ -14,7 +14,11 @@ temporário (nada toca a produção) e executa uma função.
 
 # python library
 import datetime
+import functools
+import http.server
+import json
 import os
+import threading
 import pathlib
 import shutil
 import socket
@@ -342,10 +346,193 @@ def test_g19_run_com_servidor_mudo_encerra_e_ainda_publica_alerta(tmp_path, sile
     assert (lpth_base / "output" / "goes1913.mp4").is_file()
     assert (lpth_base / "output" / "goes1913.gif").is_file()
 
+    # ...e o status para o painel registra o timeout e o alerta
+    ldct_status = json.loads((lpth_base / "output" / "goes1913_status.json").read_text())
+    assert 124 == ldct_status["work_status"]
+    assert ldct_status["alert_active"] is True
+    assert ldct_status["newest_frame_epoch"] is None
+
     # e a trava foi liberada: a execução seguinte não sai com "já em andamento"
     lproc = subprocess.run(["bash", str(MPTH_ROOT / "g19_run.sh")], env=ldct_env,
                            capture_output=True, text=True, check=False, timeout=60)
 
     assert "já em andamento" not in lproc.stderr
+
+# ─────────────────────────────────────────────────────────────────────────────────────
+# etapa 5: status para o painel
+# ─────────────────────────────────────────────────────────────────────────────────────
+
+def _read_status(fpth_app_root: pathlib.Path) -> dict:
+    """
+    lê o goes1913_status.json de um G19_PATH de teste
+    """
+    return json.loads((_base_dir(fpth_app_root) / "output" / "goes1913_status.json").read_text())
+
+def test_write_status_file_com_imagem_e_alerta(tmp_path):
+    lpth_raw = _raw_dir(tmp_path)
+    lpth_raw.mkdir(parents=True)
+
+    # duas imagens: a mais nova (pelo mtime = captura) é a de 02:30 UTC
+    li_newest = int(datetime.datetime(2026, 11, 8, 2, 30, tzinfo=datetime.timezone.utc).timestamp())
+    for ls_name, li_mtime in [("S11161213_202611080220.jpg", li_newest - 600),
+                              ("S11161213_202611080230.jpg", li_newest)]:
+        lpth_frame = lpth_raw / ls_name
+        lpth_frame.write_bytes(b"x")
+        os.utime(lpth_frame, (li_mtime, li_mtime))
+
+    lf_before = time.time()
+    lproc = _run_bash(tmp_path, 'echo 1 > "${GS_ALERT_ACTIVE_FILE}"; '
+                                'echo $(( $(date +%s) - 1800 )) > "${GS_LAST_EVENT_FILE}"; '
+                                'write_status_file 0')
+
+    assert 0 == lproc.returncode, lproc.stderr
+
+    ldct_status = _read_status(tmp_path)
+    assert lf_before - 2 <= ldct_status["generated_epoch"] <= time.time() + 2
+    assert ldct_status["generated_utc"].endswith("Z")
+    assert "2026-11-08T02:30:00Z" == ldct_status["newest_frame_utc"]
+    assert li_newest == ldct_status["newest_frame_epoch"]
+    assert 30 == ldct_status["idle_minutes"]
+    assert ldct_status["alert_active"] is True
+    assert 0 == ldct_status["work_status"]
+
+def test_write_status_file_sem_imagens_usa_null(tmp_path):
+    lproc = _run_bash(tmp_path, 'write_status_file 124')
+
+    assert 0 == lproc.returncode, lproc.stderr
+
+    ldct_status = _read_status(tmp_path)
+    assert ldct_status["newest_frame_utc"] is None
+    assert ldct_status["newest_frame_epoch"] is None
+    assert ldct_status["alert_active"] is False
+    assert 124 == ldct_status["work_status"]
+
+# ─────────────────────────────────────────────────────────────────────────────────────
+# g19_check.sh
+# ─────────────────────────────────────────────────────────────────────────────────────
+
+def _run_check(fpth_app_root: pathlib.Path, *fargs: str) -> subprocess.CompletedProcess:
+    """
+    executa g19_check.sh com G19_PATH apontando para o diretório de teste
+    """
+    ldct_env = dict(os.environ)
+    ldct_env["G19_PATH"] = str(fpth_app_root)
+
+    return subprocess.run(["bash", str(MPTH_ROOT / "g19_check.sh"), *fargs], env=ldct_env,
+                          capture_output=True, text=True, check=False, timeout=60)
+
+def _write_status(fpth_app_root: pathlib.Path, *, fi_age_min: int = 0, fv_alert: bool = False,
+                  fi_work_status: int = 0) -> pathlib.Path:
+    """
+    grava um goes1913_status.json de teste (como o write_status_file)
+
+    :returns: o caminho do arquivo
+    """
+    lpth_out = _base_dir(fpth_app_root) / "output"
+    lpth_out.mkdir(parents=True, exist_ok=True)
+
+    lpth_status = lpth_out / "goes1913_status.json"
+    lpth_status.write_text(json.dumps({"generated_utc": "x",
+                                       "generated_epoch": int(time.time()) - fi_age_min * 60,
+                                       "newest_frame_utc": None,
+                                       "newest_frame_epoch": None,
+                                       "idle_minutes": 7,
+                                       "alert_active": fv_alert,
+                                       "work_status": fi_work_status}, indent=2))
+    return lpth_status
+
+@pytest.mark.parametrize("fdct_status, fi_expected_rc, fs_expected_prefix",
+                         [({}, 0, "OK"),
+                          ({"fv_alert": True}, 1, "WARNING"),
+                          ({"fi_work_status": 124}, 1, "WARNING"),
+                          ({"fi_age_min": 24}, 0, "OK"),           # dentro de GI_STATUS_MAX_AGE_MIN
+                          ({"fi_age_min": 40}, 2, "CRITICAL"),     # pipeline parado
+                          ({"fi_age_min": 40, "fv_alert": True}, 2, "CRITICAL")])
+def test_g19_check_classifica_o_status(tmp_path, fdct_status, fi_expected_rc, fs_expected_prefix):
+    _write_status(tmp_path, **fdct_status)
+
+    lproc = _run_check(tmp_path)
+
+    assert fi_expected_rc == lproc.returncode, lproc.stdout + lproc.stderr
+    assert lproc.stdout.startswith(fs_expected_prefix)
+
+def test_g19_check_status_ausente_ou_invalido_e_unknown(tmp_path):
+    # ausente
+    lproc = _run_check(tmp_path)
+
+    assert 3 == lproc.returncode
+    assert lproc.stdout.startswith("UNKNOWN")
+
+    # inválido (ex.: cortado no meio)
+    lpth_status = _write_status(tmp_path)
+    lpth_status.write_text('{"generated_epoch": ')
+
+    lproc = _run_check(tmp_path)
+
+    assert 3 == lproc.returncode
+    assert lproc.stdout.startswith("UNKNOWN")
+
+def test_g19_check_le_status_por_url(tmp_path):
+    lpth_status = _write_status(tmp_path, fv_alert=True)
+
+    # serve o diretório de saída por HTTP, como o painel faria
+    lcls_handler = functools.partial(http.server.SimpleHTTPRequestHandler,
+                                     directory=str(lpth_status.parent))
+    lsrv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), lcls_handler)
+    threading.Thread(target=lsrv.serve_forever, daemon=True).start()
+
+    try:
+        ls_url = f"http://127.0.0.1:{lsrv.server_address[1]}"
+
+        lproc = _run_check(tmp_path, f"{ls_url}/goes1913_status.json")
+        assert 1 == lproc.returncode, lproc.stdout + lproc.stderr
+        assert lproc.stdout.startswith("WARNING")
+
+        # URL inexistente (404)
+        lproc = _run_check(tmp_path, f"{ls_url}/nada.json")
+        assert 3 == lproc.returncode
+
+    finally:
+        lsrv.shutdown()
+
+# ─────────────────────────────────────────────────────────────────────────────────────
+# tamanho da animação
+# ─────────────────────────────────────────────────────────────────────────────────────
+
+def _probe_size(fpth_video: pathlib.Path) -> tuple[int, int]:
+    """
+    largura e altura do 1o stream de vídeo (ffprobe)
+    """
+    ls_out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                             "-show_entries", "stream=width,height", "-of", "csv=p=0",
+                             str(fpth_video)],
+                            capture_output=True, text=True, check=True).stdout
+    li_width, li_height = ls_out.strip().split(",")
+    return int(li_width), int(li_height)
+
+@needs_ffmpeg
+@pytest.mark.parametrize("fi_width, ftpl_expected",
+                         [(200, (200, 152)),    # reduz; altura proporcional e PAR (151 -> 152)
+                          (800, (400, 302))])   # nunca amplia
+def test_animacao_reduzida_a_gi_animation_width(tmp_path, fi_width, ftpl_expected):
+    lpth_raw = _raw_dir(tmp_path)
+    lpth_raw.mkdir(parents=True)
+
+    # 3 quadros sintéticos 400x302
+    for li in range(3):
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi",
+                        "-i", "testsrc=size=400x302:rate=1", "-frames:v", "1",
+                        str(lpth_raw / f"S11161213_20261108020{li}.jpg")], check=True)
+
+    # quadros sintéticos são pequenos: desliga o filtro de imagens corrompidas
+    lproc = _run_bash(tmp_path, f'GI_MIN_IMAGE_BYTES=0; GI_ANIMATION_WIDTH={fi_width}; '
+                                f'encode_animation_from_newest_frames')
+
+    assert 0 == lproc.returncode, lproc.stderr
+
+    lpth_out = _base_dir(tmp_path) / "output"
+    assert ftpl_expected == _probe_size(lpth_out / "goes1913.mp4")
+    assert ftpl_expected == _probe_size(lpth_out / "goes1913.gif")
+
 
 # < the end >──────────────────────────────────────────────────────────────────────────
