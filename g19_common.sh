@@ -17,7 +17,20 @@
 # sempre "source"ado (depois de g19_cfg.sh), nunca executado.  Só define
 # funções: nada roda no source.
 #
-# 2026.nov  mlabru  - imagens corrompidas (menores que GI_MIN_IMAGE_BYTES)
+# 2026.nov  mlabru  - corrigido: o mês do diretório remoto era o da hora
+#                     local; agora é o de UTC, como os nomes das imagens
+#                   - timeouts no curl do índice remoto (um servidor mudo
+#                     prendia a execução e a trava para sempre)
+#                   - remove_stale_temporary_files: limpa os ".tmp_*" de
+#                     uma execução interrompida
+#                   - o alerta "sem dados" também substitui o GIF (antes só
+#                     o MP4: o GIF seguia mostrando a animação velha)
+#                   - corrigido: o watchdog zerava o flag do alerta ao ver
+#                     dados recentes, mesmo com a animação falhando (o
+#                     alerta seguia publicado com o flag em 0).  Agora só a
+#                     animação o zera, ao publicar MP4 ou GIF
+#                     (mark_alert_inactive)
+#                   - imagens corrompidas (menores que GI_MIN_IMAGE_BYTES)
 #                     são descartadas no download e ignoradas pela
 #                     animação (is_image_too_small)
 #
@@ -139,6 +152,21 @@ build_temporary_output_path()
 
 } # build_temporary_output_path
 
+# -------------------------------------------------------------------------------------
+# apaga os temporários ocultos (".tmp_*") de G19_RAW e G19_OUT deixados por
+# uma execução interrompida (timeout, kill).  Os de G19_RAW nunca são
+# apagados pela retenção (que os ignora), e os de G19_OUT levam o PID no
+# nome: sem esta limpeza, ficariam para sempre.  Só é seguro com a trava de
+# instância obtida: nenhuma outra execução pode estar escrevendo neles
+#
+# uso: remove_stale_temporary_files
+#
+remove_stale_temporary_files()
+{
+    find "${G19_RAW}" "${G19_OUT}" -maxdepth 1 -type f -name '.tmp_*' -delete
+
+} # remove_stale_temporary_files
+
 # ═════════════════════════════════════════════════════════════════════════════════════
 # timestamp no nome do arquivo -> data de modificação (mtime)
 # ═════════════════════════════════════════════════════════════════════════════════════
@@ -230,14 +258,16 @@ set_mtime_from_filename_timestamp()
 # -------------------------------------------------------------------------------------
 # monta a URL do diretório remoto do mês corrente.  O INPE separa as imagens
 # em <ano>/<mês>/; por isso a URL é recalculada a cada chamada, e não fixada
-# como constante em g19_cfg.sh
+# como constante em g19_cfg.sh.  O mês é o de UTC, como os nomes das
+# imagens: em hora local (-03), das 21:00 às 23:59 do último dia do mês o
+# diretório listado seria o do mês anterior, sem nenhuma imagem nova
 #
 # uso: build_remote_month_url
 # retorno: imprime a URL, terminada em "/"
 #
 build_remote_month_url()
 {
-    echo "${REMOTE_URL}/$(date +%Y)/$(date +%m)/"
+    echo "${REMOTE_URL}/$(date -u +%Y/%m)/"
 
 } # build_remote_month_url
 
@@ -258,7 +288,10 @@ list_remote_files()
     # 2. extrai os atributos href="<algo>.jpg"
     # 3. fica só com o valor entre aspas
     # 4. descarta links com "/" (subdiretórios, caminhos absolutos)
-    curl -fsSL "${ls_directory_url}" \
+    # os timeouts impedem que um servidor mudo prenda a execução
+    curl -fsSL --connect-timeout "${GI_CURL_CONNECT_TIMEOUT_SEC}" \
+               --max-time "${GI_LIST_MAX_TIME_SEC}" \
+               "${ls_directory_url}" \
     | grep -oE 'href="[^"]+\.'"${GS_IMG_EXT}"'"' \
     | cut -d'"' -f2 \
     | grep -v '/' \
@@ -310,7 +343,7 @@ download_one_file()
 
     if ! curl --fail --silent --show-error \
               --retry 3 --retry-delay 5 \
-              --connect-timeout 10 --max-time 120 \
+              --connect-timeout "${GI_CURL_CONNECT_TIMEOUT_SEC}" --max-time 120 \
               "${ls_directory_url}${ls_file_name}" -o "${ls_temporary_path}"; then
         log "[error]: falha no download de ${ls_file_name}"
         rm -f "${ls_temporary_path}"
@@ -599,6 +632,19 @@ encode_gif_from_sequence()
 } # encode_gif_from_sequence
 
 # -------------------------------------------------------------------------------------
+# registra em GS_ALERT_ACTIVE_FILE que o vídeo de alerta NÃO está mais
+# publicado.  Chamada só por quem de fato substituiu uma saída (a animação):
+# o flag descreve o que está publicado, não se os dados estão em dia
+#
+# uso: mark_alert_inactive
+#
+mark_alert_inactive()
+{
+    write_file_atomically "${GS_ALERT_ACTIVE_FILE}" "0"
+
+} # mark_alert_inactive
+
+# -------------------------------------------------------------------------------------
 # substitui o arquivo de métricas pelo resultado da última animação
 # (frames=, last_update=).  O idle_minutes= some por um instante: o watchdog,
 # que roda logo depois na mesma execução, o recoloca.
@@ -646,14 +692,27 @@ encode_animation_from_newest_frames()
     fi
 
     local li_rc=0
+    # alguma saída (MP4 ou GIF) foi substituída pela animação ?
+    local ls_published=false
 
     if encode_mp4_from_sequence; then
         write_animation_metrics "${GI_COPIED_FRAME_COUNT}"
+        ls_published=true
     else
         li_rc=1
     fi
 
-    encode_gif_from_sequence || li_rc=1
+    if encode_gif_from_sequence; then
+        ls_published=true
+    else
+        li_rc=1
+    fi
+
+    # o alerta deixou de estar publicado (inteiro) assim que uma das saídas foi
+    # substituída; se as duas falharam, ele continua lá e o flag fica como está
+    if [[ "${ls_published}" == true ]]; then
+        mark_alert_inactive
+    fi
 
     log "[info]: animação concluída (${GI_COPIED_FRAME_COUNT} frames)."
 
@@ -709,41 +768,62 @@ update_idle_minutes_in_metrics()
 } # update_idle_minutes_in_metrics
 
 # -------------------------------------------------------------------------------------
-# gera um MP4 preto com o texto GS_ALERT_TEXT e o publica no lugar da
-# animação, para o painel deixar claro que as imagens estão desatualizadas.
-# publica via temporário + mv, como as animações.
+# gera um MP4 e um GIF pretos com o texto GS_ALERT_TEXT e os publica no lugar
+# da animação (os dois: o painel pode exibir qualquer um), para deixar claro
+# que as imagens estão desatualizadas.  Os dois são gerados em temporários e
+# só publicados (mv) se ambos deram certo: o painel nunca vê o alerta num
+# formato e a animação velha no outro por causa de uma falha do ffmpeg.
 #
 # uso: encode_unavailable_alert_video
-# retorno: 0 se publicou, 1 se o ffmpeg falhou
+# retorno: 0 se publicou os dois, 1 se o ffmpeg falhou (nada é publicado)
 #
 encode_unavailable_alert_video()
 {
-    local ls_temporary_mp4
-    ls_temporary_mp4="$(build_temporary_output_path alert mp4)"
-
     # lavfi color: fundo preto gerado pelo próprio ffmpeg (sem imagem de entrada)
+    local ls_background="color=c=black:s=${GS_ALERT_SIZE}:d=${GI_ALERT_DURATION_SEC}"
     # drawtext: texto branco centralizado
+    local ls_text_filter="drawtext=text='${GS_ALERT_TEXT}':fontcolor=white:fontsize=40:x=(w-text_w)/2:y=(h-text_h)/2"
+
+    local ls_temporary_mp4 ls_temporary_gif
+    ls_temporary_mp4="$(build_temporary_output_path alert mp4)"
+    ls_temporary_gif="$(build_temporary_output_path alert gif)"
+
     if ! ffmpeg -y -loglevel error \
-                -f lavfi -i "color=c=black:s=${GS_ALERT_SIZE}:d=${GI_ALERT_DURATION_SEC}" \
-                -vf "drawtext=text='${GS_ALERT_TEXT}':fontcolor=white:fontsize=40:x=(w-text_w)/2:y=(h-text_h)/2" \
+                -f lavfi -i "${ls_background}" \
+                -vf "${ls_text_filter}" \
                 -c:v libx264 -pix_fmt yuv420p \
                 "${ls_temporary_mp4}"; then
-        log "[error]: ffmpeg falhou na geração do vídeo de alerta"
+        log "[error]: ffmpeg falhou na geração do vídeo de alerta (MP4)"
         rm -f "${ls_temporary_mp4}"
         return 1
     fi
 
+    # GIF a 1 quadro/s: a imagem é estática, mais quadros só aumentariam o arquivo
+    if ! ffmpeg -y -loglevel error \
+                -f lavfi -i "${ls_background}:r=1" \
+                -vf "${ls_text_filter}" \
+                "${ls_temporary_gif}"; then
+        log "[error]: ffmpeg falhou na geração do vídeo de alerta (GIF)"
+        rm -f "${ls_temporary_mp4}" "${ls_temporary_gif}"
+        return 1
+    fi
+
     mv "${ls_temporary_mp4}" "${G19_OUT}/${GOES1913_MP4}"
+    mv "${ls_temporary_gif}" "${G19_OUT}/${GOES1913_GIF}"
 
 } # encode_unavailable_alert_video
 
 # -------------------------------------------------------------------------------------
 # uma verificação do watchdog:
 #   1. calcula há quantos minutos não chega imagem e grava em idle_minutes=
-#   2. dados recentes -> marca o alerta como inativo e termina
+#   2. dados recentes -> termina
 #   3. alerta já publicado -> termina (não recodifica a cada execução)
 #   4. publica o vídeo de alerta e marca o alerta como ativo
-# a próxima animação gerada substitui o vídeo de alerta automaticamente.
+# a próxima animação gerada substitui o vídeo de alerta e só ela marca o
+# alerta como inativo (encode_animation_from_newest_frames).  O watchdog
+# NÃO o desmarca ao ver dados recentes: se a animação falhou, o alerta
+# continua publicado, e o flag tem de continuar dizendo isso -- senão a
+# próxima parada não republicaria o alerta sobre uma saída velha.
 #
 # uso: check_data_staleness_and_alert
 #
@@ -755,7 +835,6 @@ check_data_staleness_and_alert()
     update_idle_minutes_in_metrics "${li_idle_minutes}"
 
     if (( li_idle_minutes <= GI_TIMEOUT_MIN )); then
-        write_file_atomically "${GS_ALERT_ACTIVE_FILE}" "0"
         return 0
     fi
 

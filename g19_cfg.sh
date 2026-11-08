@@ -11,7 +11,11 @@
 # todo caminho deriva de G19_PATH, que pode ser sobreposto pelo ambiente
 # (ex.: G19_PATH=/tmp/g19 bash g19_run.sh) para testar sem tocar na produção.
 #
-# 2026.nov  mlabru  - GI_MIN_IMAGE_BYTES: imagens corrompidas (< 100 KiB)
+# 2026.nov  mlabru  - timeouts: GI_CURL_CONNECT_TIMEOUT_SEC,
+#                     GI_LIST_MAX_TIME_SEC (índice remoto) e
+#                     GI_RUN_TIMEOUT_SEC/GI_RUN_KILL_AFTER_SEC (etapas de
+#                     trabalho de uma execução)
+#                   - GI_MIN_IMAGE_BYTES: imagens corrompidas (< 100 KiB)
 #                     ficam fora da animação
 #
 # 2026.out  mlabru  - só cron (como o 23.blitz): saem o modo systemd
@@ -113,6 +117,20 @@ GI_TIMEOUT_MIN=15
 # publica uma imagem corrompida, sempre com menos de 100 KiB: abaixo deste
 # tamanho o download é descartado e a imagem fica fora da animação
 GI_MIN_IMAGE_BYTES=$((100 * 1024))
+
+# timeout de conexão (s) de todo curl (índice remoto e imagens)
+GI_CURL_CONNECT_TIMEOUT_SEC=10
+# tempo máximo (s) para baixar o índice remoto.  Sem ele, um servidor que
+# aceita a conexão e não responde prende a execução (e a trava) para sempre
+GI_LIST_MAX_TIME_SEC=60
+
+# tempo máximo (s) das etapas de trabalho (download, retenção, animação) de
+# uma execução.  Esgotado, elas são encerradas (SIGTERM, e SIGKILL
+# GI_RUN_KILL_AFTER_SEC depois) e o watchdog roda mesmo assim.  A soma tem de
+# ficar abaixo do intervalo do cron (600 s).  Pode ser sobreposto pelo
+# ambiente (testes)
+GI_RUN_TIMEOUT_SEC="${GI_RUN_TIMEOUT_SEC:-480}"
+GI_RUN_KILL_AFTER_SEC=30
 
 # quadros por segundo da animação (GIF e MP4)
 GI_ANIMATION_FPS=2
