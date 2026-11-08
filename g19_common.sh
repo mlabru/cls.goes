@@ -19,7 +19,10 @@
 # sempre "source"ado (depois de g19_cfg.sh), nunca executado.  Só define
 # funções: nada roda no source.
 #
-# 2026.nov  mlabru  - alerta com fonte explícita (resolve_alert_font_file,
+# 2026.nov  mlabru  - ffmpeg sempre com -nostdin: rodado de um terminal sob o
+#                     timeout (grupo de processos em segundo plano), lia o
+#                     tty, parava com SIGTTIN e a animação esgotava o tempo
+#                   - alerta com fonte explícita (resolve_alert_font_file,
 #                     build_alert_text_filter): o drawtext sem fontfile
 #                     dependia do fontconfig do ffmpeg do host.  Se o
 #                     drawtext falhar mesmo assim, publica o alerta sem
@@ -683,7 +686,10 @@ encode_mp4_from_sequence()
     # -crf: qualidade (GI_MP4_CRF)
     # +faststart: o vídeo começa a tocar antes de baixar inteiro
     # -vsync cfr: taxa de quadros constante
-    if ! ffmpeg -y -loglevel error \
+    # -nostdin: o ffmpeg lê o teclado ("q" encerra); sob o timeout, rodado de
+    # um terminal, isso o para com SIGTTIN até esgotar o tempo.  Vale para
+    # todas as chamadas ao ffmpeg deste arquivo
+    if ! ffmpeg -nostdin -y -loglevel error \
                 -framerate "${GI_ANIMATION_FPS}" \
                 -i "${G19_TEMP}/frame_%03d.${GS_IMG_EXT}" \
                 -vf "$(build_scale_filter)" \
@@ -720,7 +726,7 @@ encode_gif_from_sequence()
     ls_temporary_gif="$(build_temporary_output_path animation gif)"
 
     # a paleta é calculada sobre os quadros JÁ reduzidos, como serão usados
-    if ! ffmpeg -y -loglevel error \
+    if ! ffmpeg -nostdin -y -loglevel error \
                 -framerate "${GI_ANIMATION_FPS}" \
                 -i "${G19_TEMP}/frame_%03d.${GS_IMG_EXT}" \
                 -vf "${ls_scale_filter},palettegen" \
@@ -730,7 +736,7 @@ encode_gif_from_sequence()
         return 1
     fi
 
-    if ! ffmpeg -y -loglevel error \
+    if ! ffmpeg -nostdin -y -loglevel error \
                 -framerate "${GI_ANIMATION_FPS}" \
                 -i "${G19_TEMP}/frame_%03d.${GS_IMG_EXT}" \
                 -i "${ls_palette_path}" \
@@ -1005,7 +1011,7 @@ encode_alert_video_pair()
     ls_temporary_mp4="$(build_temporary_output_path alert mp4)"
     ls_temporary_gif="$(build_temporary_output_path alert gif)"
 
-    if ! ffmpeg -y -loglevel error \
+    if ! ffmpeg -nostdin -y -loglevel error \
                 -f lavfi -i "${ls_background}" \
                 -vf "${ls_video_filter}" \
                 -c:v libx264 -pix_fmt yuv420p \
@@ -1016,7 +1022,7 @@ encode_alert_video_pair()
     fi
 
     # GIF a 1 quadro/s: a imagem é estática, mais quadros só aumentariam o arquivo
-    if ! ffmpeg -y -loglevel error \
+    if ! ffmpeg -nostdin -y -loglevel error \
                 -f lavfi -i "${ls_background}:r=1" \
                 -vf "${ls_video_filter}" \
                 "${ls_temporary_gif}"; then

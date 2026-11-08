@@ -387,6 +387,63 @@ def test_g19_run_com_servidor_mudo_encerra_e_ainda_publica_alerta(tmp_path, sile
 
     assert "já em andamento" not in lproc.stderr
 
+def test_todas_as_chamadas_ao_ffmpeg_usam_nostdin(tmp_path):
+    lpth_raw = _raw_dir(tmp_path)
+    lpth_raw.mkdir(parents=True)
+    (lpth_raw / "S11161213_202611080100.jpg").write_bytes(MBY_VALID_IMAGE)
+
+    # ffmpeg falso que falha sem -nostdin: animação (MP4, paleta, GIF) e
+    # alerta (MP4, GIF) só publicam se todas as 5 chamadas o passarem
+    lproc = _run_bash(tmp_path,
+                      'ffmpeg() { [[ " $* " == *" -nostdin "* ]] || return 1; : > "${@: -1}"; }; '
+                      'encode_animation_from_newest_frames; '
+                      'echo 0 > "${GS_LAST_EVENT_FILE}"; '
+                      'check_data_staleness_and_alert; '
+                      'cat "${GS_ALERT_ACTIVE_FILE}"')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert "1" == lproc.stdout.strip()
+    assert "sem texto" not in lproc.stderr
+
+@pytest.mark.skipif(shutil.which("script") is None, reason="script (util-linux) indisponível")
+def test_g19_run_de_um_terminal_nao_trava_no_ffmpeg(tmp_path):
+    # índice remoto falso com uma imagem do horário corrente (fora da retenção
+    # por idade nenhuma)
+    ldt_now = datetime.datetime.now(datetime.timezone.utc)
+    lpth_month = tmp_path / "remote" / ldt_now.strftime("%Y/%m")
+    lpth_month.mkdir(parents=True)
+    (lpth_month / f"S11161213_{ldt_now:%Y%m%d%H%M}.jpg").write_bytes(MBY_VALID_IMAGE)
+
+    # ffmpeg falso que lê o stdin, como o real lê o teclado: rodado de um
+    # terminal no grupo de processos do timeout (segundo plano), para com
+    # SIGTTIN e a execução esgota o tempo
+    lpth_bin = tmp_path / "bin"
+    lpth_bin.mkdir()
+    lpth_ffmpeg = lpth_bin / "ffmpeg"
+    lpth_ffmpeg.write_text('#!/bin/bash\nread -r -t 20 _ || true\n: > "${@: -1}"\n')
+    lpth_ffmpeg.chmod(0o755)
+
+    lsrv = _serve_directory(tmp_path / "remote")
+
+    ldct_env = dict(os.environ)
+    ldct_env.update({"G19_PATH": str(tmp_path / "app"),
+                     "REMOTE_URL": f"http://127.0.0.1:{lsrv.server_address[1]}",
+                     "GI_RUN_TIMEOUT_SEC": "10",
+                     "PATH": f"{lpth_bin}:{os.environ['PATH']}"})
+
+    # script: roda g19_run.sh com um pseudo-terminal como terminal de controle
+    try:
+        lproc = subprocess.run(["script", "-qec", f"bash {MPTH_ROOT / 'g19_run.sh'}", "/dev/null"],
+                               env=ldct_env, stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, check=False, timeout=60)
+    finally:
+        lsrv.shutdown()
+
+    assert 0 == lproc.returncode, lproc.stdout
+    assert "excederam" not in lproc.stdout
+    assert 0 == _read_status(tmp_path / "app")["work_status"]
+    assert (_base_dir(tmp_path / "app") / "output" / "goes1913.mp4").is_file()
+
 # ─────────────────────────────────────────────────────────────────────────────────────
 # etapa 5: status para o painel
 # ─────────────────────────────────────────────────────────────────────────────────────

@@ -26,7 +26,10 @@
 # corrente em vez da do anterior.  Ajuste o 3 ao atraso observado no log):
 #   3-59/10 * * * * /home/<usuário>/Public/g19_run.sh > /dev/null 2>&1
 #
-# 2026.nov  mlabru  - passo 5: write_status_file (status para o painel)
+# 2026.nov  mlabru  - o filho (--work) roda com stdin em /dev/null: rodado de
+#                     um terminal, o ffmpeg lia o tty em segundo plano,
+#                     parava (SIGTTIN) e a execução esgotava os 480 s
+#                   - passo 5: write_status_file (status para o painel)
 #                   - crontab sugerido defasado (3-59/10): com */10 cada
 #                     imagem chegava ~10 min atrasada
 #                   - corrigido: um curl/ffmpeg travado ou um erro sob
@@ -116,6 +119,9 @@ run_work_stages()
 # erro abortando o filho (set -e) impedem o watchdog, que roda no pai.  O
 # timeout encerra o grupo de processos inteiro (curl e ffmpeg inclusive).
 # o filho herda o fd 200 e, com ele, a trava do pai: não a obtém de novo.
+# o timeout põe o filho num grupo de processos próprio, em segundo plano no
+# terminal: quem ler o tty ali (o ffmpeg lê o teclado) para com SIGTTIN até
+# o tempo esgotar.  Por isso o stdin do filho é /dev/null.
 #
 # uso: run_work_stages_with_timeout
 # retorno: o status do filho (124/137 = tempo esgotado)
@@ -125,7 +131,7 @@ run_work_stages_with_timeout()
     local li_rc=0
 
     timeout --kill-after="${GI_RUN_KILL_AFTER_SEC}" "${GI_RUN_TIMEOUT_SEC}" \
-            bash "${GS_SCRIPT_DIR}/g19_run.sh" --work || li_rc=$?
+            bash "${GS_SCRIPT_DIR}/g19_run.sh" --work < /dev/null || li_rc=$?
 
     if (( li_rc == 124 || li_rc == 137 )); then
         log "[error]: etapas de trabalho excederam ${GI_RUN_TIMEOUT_SEC} s e foram encerradas."
