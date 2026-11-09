@@ -24,14 +24,9 @@ tst_env/
 *.db-shm
 *.db-wal
 
-# intermediários por execução (VOL_TEMP; ex: PNGs do volViewer em data/temp/viewer)
-data/temp/
-
 # dados de execução do pipeline (saídas, estado, trava, sequência do ffmpeg):
-# não são código.  De data/ só ficam no git 2 imagens de amostra
+# não são código.
 data/goes19/13/output/
 data/goes19/13/state/
 data/goes19/13/temp/
-data/goes19/13/raw/*
-!data/goes19/13/raw/S11161213_202611080220.jpg
-!data/goes19/13/raw/S11161213_202611080230.jpg
+data/goes19/13/raw/
