@@ -11,7 +11,19 @@
 # todo caminho deriva de G19_PATH, que pode ser sobreposto pelo ambiente
 # (ex.: G19_PATH=/tmp/g19 bash g19_run.sh) para testar sem tocar na produção.
 #
-# 2026.nov  mlabru  - GS_ALERT_FONT_FILE, GS_ALERT_FONT_CANDIDATES e
+# 2026.nov  mlabru  - estado em vez de evento: GS_LAST_EVENT_FILE dá lugar a
+#                     GS_WATCHDOG_START_FILE (o watchdog mede a idade da
+#                     imagem mais nova) e entra GS_ANIMATION_FRAMES_FILE
+#                     (imagens da animação publicada, para regerar só
+#                     quando mudam)
+#                   - GI_TIMEOUT_MIN 15 -> 30: um único horário perdido pelo
+#                     INPE já publicava o alerta
+#                   - GI_DOWNLOAD_MAX_TIME_SEC/GI_DOWNLOAD_RETRY_MAX_TIME_SEC:
+#                     uma imagem lenta consumia todo o GI_RUN_TIMEOUT_SEC
+#                   - GI_WATCHDOG_TIMEOUT_SEC (o ffmpeg do alerta não tinha
+#                     limite) e GI_RUN_TIMEOUT_SEC 480 -> 420 para caber
+#                   - GS_REMOTE_NAME_PREFIX: só nomes do produto esperado
+#                   - GS_ALERT_FONT_FILE, GS_ALERT_FONT_CANDIDATES e
 #                     GS_ALERT_FALLBACK_COLOR: fonte explícita do alerta e
 #                     alerta sem texto quando o drawtext falha
 #                   - GOES1913_STATUS e GI_STATUS_MAX_AGE_MIN (status do
@@ -71,7 +83,7 @@ G19_BASE="${G19_PATH}/data/goes19/13"
 G19_OUT="${G19_BASE}/output"
 # imagens brutas baixadas do INPE (uma por horário)
 G19_RAW="${G19_BASE}/raw"
-# arquivos de estado, locks e FIFO (todos ocultos, começam com ".g19")
+# arquivos de estado e a trava de instância (todos ocultos, começam com ".g19")
 G19_STATE="${G19_BASE}/state"
 # sequência numerada frame_000.jpg, frame_001.jpg, ... que o ffmpeg lê
 G19_TEMP="${G19_BASE}/temp"
@@ -93,8 +105,16 @@ GOES1913_MP4="goes1913.mp4"
 # ele que o painel (ou g19_check.sh) sabe se o pipeline está vivo
 GOES1913_STATUS="goes1913_status.json"
 
-# epoch (segundos) da última imagem nova baixada -- base do watchdog
-GS_LAST_EVENT_FILE="${G19_STATE}/.g19_last_event"
+# epoch (segundos) da primeira execução do pipeline neste host.  O watchdog
+# mede a idade da imagem válida mais nova de G19_RAW; este arquivo só vale
+# quando não há imagem (máquina nova, ou a retenção já apagou todas) ou ela
+# é anterior a ele: dá à primeira execução a carência de GI_TIMEOUT_MIN
+GS_WATCHDOG_START_FILE="${G19_STATE}/.g19_watchdog_start"
+# imagens (nomes, da mais antiga para a mais nova) da animação publicada.
+# só existe quando MP4 e GIF publicados são exatamente estas imagens: a
+# animação é regerada quando a lista atual de G19_RAW for diferente (ver
+# is_animation_outdated).  Apagado ao publicar o alerta
+GS_ANIMATION_FRAMES_FILE="${G19_STATE}/.g19_animation_frames"
 # "1" enquanto o vídeo de alerta estiver publicado, "0" caso contrário.  é um
 # arquivo (e não uma variável) para sobreviver entre execuções do cron: o
 # alerta não é recodificado a cada execução
@@ -112,6 +132,10 @@ G19_CRON_LOCK="${G19_STATE}/.g19.cron.lock"
 
 # extensão das imagens (local e remota)
 GS_IMG_EXT="jpg"
+# prefixo do nome das imagens do produto no índice remoto: só são baixados
+# os nomes <prefixo><YYYYMMDDhhmm>.<ext>.  Garante também que a ordem
+# alfabética dos nomes seja a cronológica
+GS_REMOTE_NAME_PREFIX="S11161213_"
 
 # quantidade máxima de imagens mantidas em G19_RAW e usadas na animação.
 # é também quantas imagens mais recentes do índice remoto são conferidas a
@@ -120,8 +144,11 @@ GS_IMG_EXT="jpg"
 GI_MAX_FILES=10
 # idade máxima de uma imagem em G19_RAW antes de ser apagada (minutos)
 GI_MAX_AGE_MIN=120
-# tempo sem imagem nova antes de publicar o vídeo de alerta (minutos)
-GI_TIMEOUT_MIN=15
+# idade máxima (min) da imagem mais nova (pelo horário de CAPTURA) antes de
+# publicar o vídeo de alerta.  Inclui o atraso de publicação do INPE (~3 a
+# 8 min): com o cron a cada 10 min, 30 tolera um ou dois horários perdidos
+# (comum: manobra, eclipse, atraso) -- com 15, um só já publicava o alerta
+GI_TIMEOUT_MIN=30
 
 # tamanho mínimo (bytes) de uma imagem válida.  de vez em quando o INPE
 # publica uma imagem corrompida, sempre com menos de 100 KiB: abaixo deste
@@ -133,13 +160,21 @@ GI_CURL_CONNECT_TIMEOUT_SEC=10
 # tempo máximo (s) para baixar o índice remoto.  Sem ele, um servidor que
 # aceita a conexão e não responde prende a execução (e a trava) para sempre
 GI_LIST_MAX_TIME_SEC=60
+# tempo máximo (s) de UMA tentativa de download de imagem (~2,7 MB) e do
+# total das tentativas (--retry-max-time do curl).  Sem o total, 4
+# tentativas de 120 s consumiam o GI_RUN_TIMEOUT_SEC inteiro numa imagem só
+GI_DOWNLOAD_MAX_TIME_SEC=60
+GI_DOWNLOAD_RETRY_MAX_TIME_SEC=90
 
-# tempo máximo (s) das etapas de trabalho (download, retenção, animação) de
-# uma execução.  Esgotado, elas são encerradas (SIGTERM, e SIGKILL
-# GI_RUN_KILL_AFTER_SEC depois) e o watchdog roda mesmo assim.  A soma tem de
-# ficar abaixo do intervalo do cron (600 s).  Pode ser sobreposto pelo
-# ambiente (testes)
-GI_RUN_TIMEOUT_SEC="${GI_RUN_TIMEOUT_SEC:-480}"
+# tempo máximo (s) das etapas de trabalho (download, retenção, animação) e
+# do watchdog (o ffmpeg do alerta) de uma execução.  Esgotado, a etapa é
+# encerrada (SIGTERM, e SIGKILL GI_RUN_KILL_AFTER_SEC depois) e a execução
+# segue: o watchdog roda mesmo se o trabalho travou, e o status sai mesmo
+# se o watchdog travou.  A soma (420 + 30 + 60 + 30 = 540) tem de ficar
+# abaixo do intervalo do cron (600 s).  Podem ser sobrepostos pelo ambiente
+# (testes)
+GI_RUN_TIMEOUT_SEC="${GI_RUN_TIMEOUT_SEC:-420}"
+GI_WATCHDOG_TIMEOUT_SEC="${GI_WATCHDOG_TIMEOUT_SEC:-60}"
 GI_RUN_KILL_AFTER_SEC=30
 
 # quadros por segundo da animação (GIF e MP4)

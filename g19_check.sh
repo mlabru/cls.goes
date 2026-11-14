@@ -17,12 +17,23 @@
 # - status ausente ou ilegível                     -> UNKNOWN  (3)
 # - gerado há mais de GI_STATUS_MAX_AGE_MIN minutos -> CRITICAL (2): o
 #   pipeline parou; o painel deve tratar a animação como indisponível
-# - alerta publicado ou etapas de trabalho falhando -> WARNING  (1)
+# - alerta publicado                                -> WARNING  (1)
+# - dados parados (idle_minutes > GI_TIMEOUT_MIN) e o alerta NÃO
+#   publicado (o ffmpeg do alerta falhou)           -> WARNING  (1)
+# - etapas de trabalho falhando                    -> WARNING  (1)
+# - animação publicada atrás da imagem mais nova
+#   (animation_newest_frame_epoch < newest_frame_epoch, ou null com
+#   imagem disponível): o painel mostra dados velhos -> WARNING (1)
 # - senão                                          -> OK       (0)
 # códigos e saída de uma linha no formato dos plugins do Nagios.
 #
 # uso: g19_check.sh [arquivo-ou-URL do status]
 #   ex.: */10 * * * * /home/<usuário>/Public/g19_check.sh || <notificar>
+#
+# 2026.nov  mlabru  - WARNING com a animação atrás da imagem mais nova
+#                     (animation_newest_frame_epoch) e com dados parados sem
+#                     alerta publicado.  Status sem o campo da animação
+#                     (versão anterior do pipeline): essa regra é pulada
 #
 # 2026.nov  mlabru  initial version (Linux/Bash)
 
@@ -84,6 +95,30 @@ extract_json_field()
 } # extract_json_field
 
 # -------------------------------------------------------------------------------------
+# a animação publicada está atrás da imagem mais nova disponível?
+#
+# uso: is_animation_behind <newest_frame_epoch> <animation_newest_frame_epoch>
+#      (cada um: número, "null", ou "absent" para o campo ausente)
+# retorno: 0 se está atrás; 1 se em dia, sem imagem ou campo ausente
+#
+is_animation_behind()
+{
+    # parameters
+    local ls_newest_frame_epoch="$1"
+    local ls_animation_frame_epoch="$2"
+
+    # status de uma versão anterior, ou nenhuma imagem: nada a comparar
+    [[ "${ls_animation_frame_epoch}" != absent ]] || return 1
+    [[ "${ls_newest_frame_epoch}" =~ ^[0-9]+$ ]] || return 1
+
+    # há imagem e nenhuma animação publicada
+    [[ "${ls_animation_frame_epoch}" =~ ^[0-9]+$ ]] || return 0
+
+    (( ls_animation_frame_epoch < ls_newest_frame_epoch ))
+
+} # is_animation_behind
+
+# -------------------------------------------------------------------------------------
 # fluxo principal (ver o cabeçalho)
 #
 # uso: main [arquivo-ou-URL do status]
@@ -104,10 +139,17 @@ main()
        ! ls_alert_active="$(extract_json_field "${ls_json}" alert_active)" || \
        ! li_work_status="$(extract_json_field "${ls_json}" work_status)" || \
        ! li_idle_minutes="$(extract_json_field "${ls_json}" idle_minutes)" || \
-       [[ ! "${li_generated_epoch}" =~ ^[0-9]+$ ]]; then
+       [[ ! "${li_generated_epoch}" =~ ^[0-9]+$ ]] || \
+       [[ ! "${li_idle_minutes}" =~ ^[0-9]+$ ]]; then
         echo "UNKNOWN: status inválido (${ls_source})"
         exit "${GI_EXIT_UNKNOWN}"
     fi
+
+    # opcionais: null sem imagem; o da animação não existe em status de
+    # versões anteriores do pipeline
+    local ls_newest_frame_epoch ls_animation_frame_epoch
+    ls_newest_frame_epoch="$(extract_json_field "${ls_json}" newest_frame_epoch || echo null)"
+    ls_animation_frame_epoch="$(extract_json_field "${ls_json}" animation_newest_frame_epoch || echo absent)"
 
     local li_age_minutes=$(( ($(date +%s) - li_generated_epoch) / 60 ))
 
@@ -117,12 +159,23 @@ main()
     fi
 
     if [[ "${ls_alert_active}" == true ]]; then
-        echo "WARNING: sem imagem nova do INPE há ${li_idle_minutes} min (alerta publicado)"
+        echo "WARNING: vídeo de alerta publicado no lugar da animação (imagem mais nova com ${li_idle_minutes} min)"
+        exit "${GI_EXIT_WARNING}"
+    fi
+
+    if (( li_idle_minutes > GI_TIMEOUT_MIN )); then
+        echo "WARNING: imagem mais nova com ${li_idle_minutes} min e o alerta NÃO foi publicado"
         exit "${GI_EXIT_WARNING}"
     fi
 
     if [[ "${li_work_status}" != 0 ]]; then
         echo "WARNING: etapas de trabalho falharam na última execução (status ${li_work_status})"
+        exit "${GI_EXIT_WARNING}"
+    fi
+
+    if is_animation_behind "${ls_newest_frame_epoch}" "${ls_animation_frame_epoch}"; then
+        echo "WARNING: animação publicada atrás da imagem mais nova" \
+             "(animação: ${ls_animation_frame_epoch}, imagem: ${ls_newest_frame_epoch})"
         exit "${GI_EXIT_WARNING}"
     fi
 

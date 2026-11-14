@@ -8,6 +8,10 @@ testes das funções bash de g19_common.sh, chamadas via subprocess: carrega
 g19_cfg.sh + g19_common.sh com G19_PATH apontando para um diretório
 temporário (nada toca a produção) e executa uma função.
 
+2026.nov  mlabru  estado em vez de evento: idade pela imagem mais nova,
+                  animação regerada quando a lista de imagens muda,
+                  status com animation_newest_frame_*, virada do mês, nomes
+                  remotos filtrados, watchdog com tempo limitado
 2026.out  mlabru  initial version (Linux/Python)
 """
 # < imports >──────────────────────────────────────────────────────────────────────────
@@ -284,7 +288,7 @@ def test_alerta_substitui_mp4_e_gif_uma_vez_so(tmp_path):
     lpth_gif.write_bytes(b"animacao velha")
 
     # última imagem em 1970 -> dados parados
-    lproc = _run_bash(tmp_path, 'echo 0 > "${GS_LAST_EVENT_FILE}"; '
+    lproc = _run_bash(tmp_path, 'echo 0 > "${GS_WATCHDOG_START_FILE}"; '
                                 'check_data_staleness_and_alert; cat "${GS_ALERT_ACTIVE_FILE}"')
 
     assert 0 == lproc.returncode, lproc.stderr
@@ -320,7 +324,7 @@ def test_flag_do_alerta_so_zera_quando_a_animacao_publica(tmp_path, fs_fail_on, 
     # alerta publicado e dados recentes (chegou imagem agora)
     lproc = _run_bash(tmp_path, _FAKE_FFMPEG +
                                 'echo 1 > "${GS_ALERT_ACTIVE_FILE}"; '
-                                'date +%s > "${GS_LAST_EVENT_FILE}"; '
+                                'date +%s > "${GS_WATCHDOG_START_FILE}"; '
                                 'encode_animation_from_newest_frames || true; '
                                 'check_data_staleness_and_alert; '
                                 'cat "${GS_ALERT_ACTIVE_FILE}"',
@@ -339,7 +343,8 @@ def test_alerta_republicado_se_dados_param_depois_de_publicacao_parcial(tmp_path
     lproc = _run_bash(tmp_path, _FAKE_FFMPEG +
                                 'echo 1 > "${GS_ALERT_ACTIVE_FILE}"; '
                                 'FAIL_ON=.gif; encode_animation_from_newest_frames || true; '
-                                'FAIL_ON=; echo 0 > "${GS_LAST_EVENT_FILE}"; '
+                                'FAIL_ON=; echo 0 > "${GS_WATCHDOG_START_FILE}"; '
+                                'touch -d @0 "${G19_RAW}"/*.jpg; '
                                 'check_data_staleness_and_alert; '
                                 'cat "${GS_ALERT_ACTIVE_FILE}"')
 
@@ -354,10 +359,11 @@ def test_g19_run_com_servidor_mudo_encerra_e_ainda_publica_alerta(tmp_path, sile
                      "REMOTE_URL": silent_server_url,
                      "GI_RUN_TIMEOUT_SEC": "2"})
 
-    # última imagem há muito tempo (sem o arquivo, a 1a execução daria carência)
+    # nenhuma imagem e o pipeline rodando há muito tempo (sem o arquivo, a 1a
+    # execução daria carência)
     lpth_state = _base_dir(tmp_path) / "state"
     lpth_state.mkdir(parents=True)
-    (lpth_state / ".g19_last_event").write_text("0\n")
+    (lpth_state / ".g19_watchdog_start").write_text("0\n")
 
     lf_start = time.monotonic()
 
@@ -397,7 +403,8 @@ def test_todas_as_chamadas_ao_ffmpeg_usam_nostdin(tmp_path):
     lproc = _run_bash(tmp_path,
                       'ffmpeg() { [[ " $* " == *" -nostdin "* ]] || return 1; : > "${@: -1}"; }; '
                       'encode_animation_from_newest_frames; '
-                      'echo 0 > "${GS_LAST_EVENT_FILE}"; '
+                      'echo 0 > "${GS_WATCHDOG_START_FILE}"; '
+                      'touch -d @0 "${G19_RAW}"/*.jpg; '
                       'check_data_staleness_and_alert; '
                       'cat "${GS_ALERT_ACTIVE_FILE}"')
 
@@ -458,17 +465,23 @@ def test_write_status_file_com_imagem_e_alerta(tmp_path):
     lpth_raw = _raw_dir(tmp_path)
     lpth_raw.mkdir(parents=True)
 
-    # duas imagens: a mais nova (pelo mtime = captura) é a de 02:30 UTC
+    # três imagens: a mais nova VÁLIDA (pelo mtime = captura) é a de 02:30
+    # UTC; a de 02:40 está corrompida e não conta
     li_newest = int(datetime.datetime(2026, 11, 8, 2, 30, tzinfo=datetime.timezone.utc).timestamp())
-    for ls_name, li_mtime in [("S11161213_202611080220.jpg", li_newest - 600),
-                              ("S11161213_202611080230.jpg", li_newest)]:
+    for ls_name, lby_content, li_mtime in [
+            ("S11161213_202611080220.jpg", MBY_VALID_IMAGE, li_newest - 600),
+            ("S11161213_202611080230.jpg", MBY_VALID_IMAGE, li_newest),
+            ("S11161213_202611080240.jpg", MBY_CORRUPTED_IMAGE, li_newest + 600)]:
         lpth_frame = lpth_raw / ls_name
-        lpth_frame.write_bytes(b"x")
+        lpth_frame.write_bytes(lby_content)
         os.utime(lpth_frame, (li_mtime, li_mtime))
 
+    # a animação publicada vai só até 02:20
     lf_before = time.time()
     lproc = _run_bash(tmp_path, 'echo 1 > "${GS_ALERT_ACTIVE_FILE}"; '
-                                'echo $(( $(date +%s) - 1800 )) > "${GS_LAST_EVENT_FILE}"; '
+                                'echo 0 > "${GS_WATCHDOG_START_FILE}"; '
+                                'printf "S11161213_202611080210.jpg\\nS11161213_202611080220.jpg\\n" '
+                                '       > "${GS_ANIMATION_FRAMES_FILE}"; '
                                 'write_status_file 0')
 
     assert 0 == lproc.returncode, lproc.stderr
@@ -478,7 +491,10 @@ def test_write_status_file_com_imagem_e_alerta(tmp_path):
     assert ldct_status["generated_utc"].endswith("Z")
     assert "2026-11-08T02:30:00Z" == ldct_status["newest_frame_utc"]
     assert li_newest == ldct_status["newest_frame_epoch"]
-    assert 30 == ldct_status["idle_minutes"]
+    assert "2026-11-08T02:20:00Z" == ldct_status["animation_newest_frame_utc"]
+    assert li_newest - 600 == ldct_status["animation_newest_frame_epoch"]
+    # idade da imagem válida mais nova
+    assert abs((time.time() - li_newest) // 60 - ldct_status["idle_minutes"]) <= 1
     assert ldct_status["alert_active"] is True
     assert 0 == ldct_status["work_status"]
 
@@ -490,6 +506,8 @@ def test_write_status_file_sem_imagens_usa_null(tmp_path):
     ldct_status = _read_status(tmp_path)
     assert ldct_status["newest_frame_utc"] is None
     assert ldct_status["newest_frame_epoch"] is None
+    assert ldct_status["animation_newest_frame_utc"] is None
+    assert ldct_status["animation_newest_frame_epoch"] is None
     assert ldct_status["alert_active"] is False
     assert 124 == ldct_status["work_status"]
 
@@ -507,24 +525,36 @@ def _run_check(fpth_app_root: pathlib.Path, *fargs: str) -> subprocess.Completed
     return subprocess.run(["bash", str(MPTH_ROOT / "g19_check.sh"), *fargs], env=ldct_env,
                           capture_output=True, text=True, check=False, timeout=60)
 
+_ABSENT = object()
+
 def _write_status(fpth_app_root: pathlib.Path, *, fi_age_min: int = 0, fv_alert: bool = False,
-                  fi_work_status: int = 0) -> pathlib.Path:
+                  fi_work_status: int = 0, fi_idle_min: int = 7,
+                  fi_newest_frame: int | None = 1_000_000,
+                  fi_animation_frame: object = 1_000_000) -> pathlib.Path:
     """
     grava um goes1913_status.json de teste (como o write_status_file)
+
+    :param fi_animation_frame: epoch, None (null) ou _ABSENT (status de uma
+                               versão anterior, sem o campo)
 
     :returns: o caminho do arquivo
     """
     lpth_out = _base_dir(fpth_app_root) / "output"
     lpth_out.mkdir(parents=True, exist_ok=True)
 
+    ldct_status = {"generated_utc": "x",
+                   "generated_epoch": int(time.time()) - fi_age_min * 60,
+                   "newest_frame_utc": None if fi_newest_frame is None else "x",
+                   "newest_frame_epoch": fi_newest_frame}
+    if fi_animation_frame is not _ABSENT:
+        ldct_status["animation_newest_frame_utc"] = None if fi_animation_frame is None else "x"
+        ldct_status["animation_newest_frame_epoch"] = fi_animation_frame
+    ldct_status.update({"idle_minutes": fi_idle_min,
+                        "alert_active": fv_alert,
+                        "work_status": fi_work_status})
+
     lpth_status = lpth_out / "goes1913_status.json"
-    lpth_status.write_text(json.dumps({"generated_utc": "x",
-                                       "generated_epoch": int(time.time()) - fi_age_min * 60,
-                                       "newest_frame_utc": None,
-                                       "newest_frame_epoch": None,
-                                       "idle_minutes": 7,
-                                       "alert_active": fv_alert,
-                                       "work_status": fi_work_status}, indent=2))
+    lpth_status.write_text(json.dumps(ldct_status, indent=2))
     return lpth_status
 
 @pytest.mark.parametrize("fdct_status, fi_expected_rc, fs_expected_prefix",
@@ -533,7 +563,17 @@ def _write_status(fpth_app_root: pathlib.Path, *, fi_age_min: int = 0, fv_alert:
                           ({"fi_work_status": 124}, 1, "WARNING"),
                           ({"fi_age_min": 24}, 0, "OK"),           # dentro de GI_STATUS_MAX_AGE_MIN
                           ({"fi_age_min": 40}, 2, "CRITICAL"),     # pipeline parado
-                          ({"fi_age_min": 40, "fv_alert": True}, 2, "CRITICAL")])
+                          ({"fi_age_min": 40, "fv_alert": True}, 2, "CRITICAL"),
+                          # animação atrás da imagem mais nova (o ffmpeg falhou)
+                          ({"fi_animation_frame": 1_000_000 - 600}, 1, "WARNING"),
+                          ({"fi_animation_frame": None}, 1, "WARNING"),
+                          # sem imagem nenhuma: nada a comparar
+                          ({"fi_newest_frame": None, "fi_animation_frame": None}, 0, "OK"),
+                          # status de uma versão anterior, sem o campo da animação
+                          ({"fi_animation_frame": _ABSENT}, 0, "OK"),
+                          # dados parados e o alerta não saiu
+                          ({"fi_idle_min": 45}, 1, "WARNING"),
+                          ({"fi_idle_min": 45, "fv_alert": True}, 1, "WARNING")])
 def test_g19_check_classifica_o_status(tmp_path, fdct_status, fi_expected_rc, fs_expected_prefix):
     _write_status(tmp_path, **fdct_status)
 
@@ -733,10 +773,10 @@ def test_gif_nao_deixa_a_paleta_em_temp(tmp_path):
     assert (_base_dir(tmp_path) / "output" / "goes1913.gif").is_file()
 
 def test_primeira_execucao_nao_publica_alerta(tmp_path):
-    # sem GS_LAST_EVENT_FILE (máquina nova): a contagem começa agora
+    # sem GS_WATCHDOG_START_FILE (máquina nova): a contagem começa agora
     lproc = _run_bash(tmp_path, 'ffmpeg() { echo ffmpeg-chamado; return 1; }; '
                                 'check_data_staleness_and_alert; '
-                                'cat "${GS_LAST_EVENT_FILE}"; '
+                                'cat "${GS_WATCHDOG_START_FILE}"; '
                                 'read_state_file_or_zero "${GS_ALERT_ACTIVE_FILE}"')
 
     assert 0 == lproc.returncode, lproc.stderr
@@ -811,7 +851,7 @@ def test_alerta_sem_texto_quando_o_drawtext_falha(tmp_path):
     lproc = _run_bash(tmp_path, 'ffmpeg() { local ls_out="${@: -1}"; '
                                 '  [[ "$*" == *drawtext* ]] && return 1; '
                                 '  echo "$*" > "${ls_out}"; }; '
-                                'echo 0 > "${GS_LAST_EVENT_FILE}"; '
+                                'echo 0 > "${GS_WATCHDOG_START_FILE}"; '
                                 'check_data_staleness_and_alert; '
                                 'cat "${GS_ALERT_ACTIVE_FILE}"')
 
@@ -825,7 +865,7 @@ def test_alerta_sem_texto_quando_o_drawtext_falha(tmp_path):
 
 def test_alerta_nem_sem_texto_nao_marca_o_flag(tmp_path):
     lproc = _run_bash(tmp_path, 'ffmpeg() { return 1; }; '
-                                'echo 0 > "${GS_LAST_EVENT_FILE}"; '
+                                'echo 0 > "${GS_WATCHDOG_START_FILE}"; '
                                 'check_data_staleness_and_alert; '
                                 'read_state_file_or_zero "${GS_ALERT_ACTIVE_FILE}"')
 
@@ -847,5 +887,219 @@ def test_alerta_com_fonte_resolvida_no_ffmpeg_real(tmp_path):
 
     assert "ok" == lproc.stdout.split()[-1], lproc.stderr
     assert (_base_dir(tmp_path) / "output" / "goes1913.gif").read_bytes().startswith(b"GIF8")
+
+# ─────────────────────────────────────────────────────────────────────────────────────
+# estado em vez de evento
+# ─────────────────────────────────────────────────────────────────────────────────────
+
+# carrega g19_run.sh sem executar o main (run_work_stages); o índice remoto
+# aponta para uma porta fechada: nenhuma imagem nova chega
+_SOURCE_RUN = (f'G19_RUN_NO_MAIN=true; source "{MPTH_ROOT}/g19_run.sh"; '
+               f'REMOTE_URL=http://127.0.0.1:9; ')
+
+# ffmpeg falso que conta as chamadas em ${G19_TEMP}/ffmpeg_calls
+_COUNTING_FFMPEG = ('ffmpeg() { echo x >> "${G19_TEMP}/ffmpeg_calls"; '
+                    '  [[ -n "${FAIL_ALL:-}" ]] && return 1; : > "${@: -1}"; }; ')
+
+def _write_fresh_frames(fpth_app_root: pathlib.Path, fi_count: int = 3,
+                        fi_newest_age_min: int = 0) -> list[str]:
+    """
+    grava em raw/ <fi_count> imagens válidas, a cada 10 min, com nome e mtime
+    coerentes (a mais nova com fi_newest_age_min minutos)
+
+    :returns: os nomes, da mais antiga para a mais nova
+    """
+    lpth_raw = _raw_dir(fpth_app_root)
+    lpth_raw.mkdir(parents=True, exist_ok=True)
+
+    li_newest = (int(time.time()) // 600) * 600 - fi_newest_age_min * 60
+    llst_names = []
+    for li in range(fi_count):
+        li_epoch = li_newest - (fi_count - 1 - li) * 600
+        ls_name = f"S11161213_{datetime.datetime.fromtimestamp(li_epoch, datetime.timezone.utc):%Y%m%d%H%M}.jpg"
+        lpth_frame = lpth_raw / ls_name
+        lpth_frame.write_bytes(MBY_VALID_IMAGE)
+        os.utime(lpth_frame, (li_epoch, li_epoch))
+        llst_names.append(ls_name)
+
+    return llst_names
+
+def test_imagens_baixadas_e_nao_animadas_sao_animadas_na_proxima_execucao(tmp_path):
+    # as imagens chegaram a raw/ numa execução interrompida (timeout) antes da
+    # animação; esta execução não baixa nada e mesmo assim tem de animá-las
+    llst_names = _write_fresh_frames(tmp_path)
+
+    lproc = _run_bash(tmp_path, _SOURCE_RUN + _COUNTING_FFMPEG +
+                                'run_work_stages; cat "${GS_ANIMATION_FRAMES_FILE}"; '
+                                'run_work_stages; wc -l < "${G19_TEMP}/ffmpeg_calls"')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    llst_out = lproc.stdout.split()
+    assert llst_names == llst_out[:3]
+    # MP4 + paleta + GIF na 1a; nada na 2a ("animação em dia")
+    assert "3" == llst_out[-1]
+    assert "animação em dia" in lproc.stderr
+
+def test_animacao_que_falhou_e_refeita_sem_imagem_nova(tmp_path):
+    _write_fresh_frames(tmp_path)
+
+    lproc = _run_bash(tmp_path, _SOURCE_RUN + _COUNTING_FFMPEG +
+                                'FAIL_ALL=1; run_work_stages || echo "rc=$?"; '
+                                'test -f "${GS_ANIMATION_FRAMES_FILE}" || echo sem-lista; '
+                                'FAIL_ALL=; run_work_stages && echo refeita; '
+                                'test -f "${GS_ANIMATION_FRAMES_FILE}" && echo com-lista')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert ["rc=1", "sem-lista", "refeita", "com-lista"] == lproc.stdout.split()
+
+def test_dados_parados_nao_regeram_a_animacao(tmp_path):
+    # imagens velhas: o watchdog cuida (alerta); regerar apagaria o alerta
+    _write_fresh_frames(tmp_path, fi_newest_age_min=60)
+
+    lproc = _run_bash(tmp_path, _SOURCE_RUN + _COUNTING_FFMPEG +
+                                'echo 0 > "${GS_WATCHDOG_START_FILE}"; '
+                                'run_work_stages; test -f "${G19_TEMP}/ffmpeg_calls" || echo sem-ffmpeg')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert "sem-ffmpeg" == lproc.stdout.strip()
+    assert "dados parados" in lproc.stderr
+
+def test_alerta_apaga_a_lista_e_a_volta_dos_dados_regera(tmp_path):
+    _write_fresh_frames(tmp_path, fi_newest_age_min=60)
+
+    lproc = _run_bash(tmp_path, _SOURCE_RUN + _COUNTING_FFMPEG +
+                                'echo 0 > "${GS_WATCHDOG_START_FILE}"; '
+                                'echo antiga > "${GS_ANIMATION_FRAMES_FILE}"; '
+                                'check_data_staleness_and_alert; '
+                                'test -f "${GS_ANIMATION_FRAMES_FILE}" || echo lista-apagada; '
+                                'cat "${GS_ALERT_ACTIVE_FILE}"')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert ["lista-apagada", "1"] == lproc.stdout.split()
+
+    # chega uma imagem nova: a animação sai e o alerta é desmarcado
+    _write_fresh_frames(tmp_path, fi_count=1)
+
+    lproc = _run_bash(tmp_path, _SOURCE_RUN + _COUNTING_FFMPEG +
+                                'run_work_stages; cat "${GS_ALERT_ACTIVE_FILE}"')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert "0" == lproc.stdout.strip()
+
+@pytest.mark.parametrize("fi_newest_age_min, fv_alert", [(23, False),   # um ou dois horários perdidos
+                                                         (35, True)])   # dados parados
+def test_alerta_so_depois_de_gi_timeout_min(tmp_path, fi_newest_age_min, fv_alert):
+    _write_fresh_frames(tmp_path, fi_newest_age_min=fi_newest_age_min)
+
+    lproc = _run_bash(tmp_path, _COUNTING_FFMPEG +
+                                'echo 0 > "${GS_WATCHDOG_START_FILE}"; '
+                                'check_data_staleness_and_alert; '
+                                'read_state_file_or_zero "${GS_ALERT_ACTIVE_FILE}"')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert ("1" if fv_alert else "0") == lproc.stdout.strip()
+
+@pytest.mark.parametrize("fs_content", ["", "lixo"], ids=["vazio", "lixo"])
+def test_inicio_do_watchdog_ilegivel_e_recriado(tmp_path, fs_content):
+    lproc = _run_bash(tmp_path, f'printf "{fs_content}" > "${{GS_WATCHDOG_START_FILE}}"; '
+                                f'compute_idle_minutes; '
+                                f'initialize_watchdog_start_if_missing; '
+                                f'cat "${{GS_WATCHDOG_START_FILE}}"')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    llst_out = lproc.stdout.split()
+    assert int(llst_out[0]) > 1_000_000   # sem referência: desde 1970
+    assert abs(time.time() - int(llst_out[1])) < 60
+
+def test_status_com_a_animacao_publicada(tmp_path):
+    llst_names = _write_fresh_frames(tmp_path)
+
+    lproc = _run_bash(tmp_path, _COUNTING_FFMPEG +
+                                'encode_animation_from_newest_frames; write_status_file 0')
+
+    assert 0 == lproc.returncode, lproc.stderr
+
+    ldct_status = _read_status(tmp_path)
+    assert ldct_status["newest_frame_epoch"] == ldct_status["animation_newest_frame_epoch"]
+    assert llst_names[-1][10:22] == \
+           f"{datetime.datetime.fromisoformat(ldct_status['animation_newest_frame_utc'].replace('Z', '+00:00')):%Y%m%d%H%M}"
+
+    # e o g19_check.sh aceita
+    lproc = _run_check(tmp_path)
+    assert 0 == lproc.returncode, lproc.stdout
+
+# ─────────────────────────────────────────────────────────────────────────────────────
+# índice remoto: nomes e virada do mês
+# ─────────────────────────────────────────────────────────────────────────────────────
+
+def test_list_remote_files_so_aceita_nomes_do_produto(tmp_path):
+    lpth_remote = tmp_path / "remote"
+    lpth_remote.mkdir()
+    (lpth_remote / "index.html").write_text(
+        '<a href="S11161213_202611080100.jpg">ok</a>'
+        '<a href="S11161213_202611080110.jpg">ok</a>'
+        '<a href="S99999999_202611080120.jpg">outro produto</a>'
+        '<a href="S11161213_20261108.jpg">timestamp curto</a>'
+        '<a href="sub/S11161213_202611080130.jpg">subdiretório</a>'
+        '<a href="thumb.jpg">lixo</a>')
+
+    lsrv = _serve_directory(lpth_remote)
+
+    try:
+        lproc = _run_bash(tmp_path, f'list_remote_files "http://127.0.0.1:{lsrv.server_address[1]}/"')
+    finally:
+        lsrv.shutdown()
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert ["S11161213_202611080100.jpg", "S11161213_202611080110.jpg"] == lproc.stdout.split()
+
+@pytest.mark.parametrize("ftpl_now, flst_expected",
+                         [((2026, 12, 1, 0, 3), ["2026/11", "2026/12"]),    # logo depois da virada
+                          ((2026, 12, 1, 1, 59), ["2026/11", "2026/12"]),   # ainda dentro de GI_MAX_AGE_MIN
+                          ((2026, 12, 1, 2, 0), ["2026/12"]),               # já fora
+                          ((2026, 1, 1, 0, 3), ["2025/12", "2026/01"]),     # virada do ano
+                          ((2026, 11, 14, 12, 0), ["2026/11"])])
+def test_list_remote_month_urls(tmp_path, ftpl_now, flst_expected):
+    li_epoch = int(datetime.datetime(*ftpl_now, tzinfo=datetime.timezone.utc).timestamp())
+
+    lproc = _run_bash(tmp_path, f'REMOTE_URL=http://x; list_remote_month_urls {li_epoch}',
+                      {"TZ": "<-03>3"})
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert [f"http://x/{ls}/" for ls in flst_expected] == lproc.stdout.split()
+
+def test_download_new_files_pega_o_mes_anterior_na_virada(tmp_path):
+    # 00:03 UTC do dia 1: a imagem das 23:50 está no diretório do mês anterior
+    li_now = int(datetime.datetime(2026, 12, 1, 0, 3, tzinfo=datetime.timezone.utc).timestamp())
+
+    lpth_remote = tmp_path / "remote"
+    for ls_month, ls_name in [("2026/11", "S11161213_202611302350.jpg"),
+                              ("2026/12", "S11161213_202612010000.jpg")]:
+        (lpth_remote / ls_month).mkdir(parents=True)
+        (lpth_remote / ls_month / ls_name).write_bytes(MBY_VALID_IMAGE)
+
+    lsrv = _serve_directory(lpth_remote)
+
+    try:
+        # "date" falso: o date real, congelado nesse instante (um -d explícito
+        # depois deste prevalece)
+        lproc = _run_bash(tmp_path / "app",
+                          f'date() {{ command date -d "@{li_now}" "$@"; }}; '
+                          f'REMOTE_URL=http://127.0.0.1:{lsrv.server_address[1]}; '
+                          f'download_new_files; echo "novas=${{GI_NEW_FILE_COUNT}}"')
+    finally:
+        lsrv.shutdown()
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert "novas=2" == lproc.stdout.strip().splitlines()[-1]
+    assert ["S11161213_202611302350.jpg", "S11161213_202612010000.jpg"] == \
+           sorted(lpth.name for lpth in _raw_dir(tmp_path / "app").iterdir())
+
+def test_write_file_atomically_usa_temporario_oculto_limpo_depois(tmp_path):
+    lproc = _run_bash(tmp_path, 'touch "${G19_STATE}/.tmp_.g19_metrics.txt.999"; '
+                                'remove_stale_temporary_files; ls -A "${G19_STATE}"')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert "" == lproc.stdout.strip()
 
 # < the end >──────────────────────────────────────────────────────────────────────────

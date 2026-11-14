@@ -7,8 +7,11 @@ A cada execução (cron, a cada 10 min) o pipeline:
 
 1. baixa as imagens novas do INPE, descartando as corrompidas (pequenas demais ou JPEG incompleto);
 2. mantém só as 10 mais recentes (no máximo 120 min);
-3. se chegou imagem nova, gera `goes1913.mp4` e `goes1913.gif` (2 quadros/s, 1096 px de largura);
-4. se o INPE parar de publicar por mais de 15 min, troca os dois por um vídeo "IMAGEM GOES-19 INDISPONIVEL";
+3. se as imagens mudaram desde a animação publicada, gera `goes1913.mp4` e `goes1913.gif` (2 quadros/s,
+   1096 px de largura). Uma animação que falhou ou foi interrompida é refeita na execução seguinte, mesmo sem
+   imagem nova;
+4. se a imagem mais nova tiver mais de 30 min (horário de captura), troca os dois por um vídeo
+   "IMAGEM GOES-19 INDISPONIVEL";
 5. publica `goes1913_status.json`, que permite detectar o próprio pipeline parado.
 
 ## Arquivos
@@ -16,10 +19,10 @@ A cada execução (cron, a cada 10 min) o pipeline:
 | arquivo | papel |
 |---|---|
 | `g19_run.sh` | ponto de entrada (cron): a ordem das etapas |
-| `g19_common.sh` | toda a lógica, organizada pelas 5 etapas |
+| `g19_common.sh` | toda a lógica, organizada pelas etapas acima |
 | `g19_cfg.sh` | só variáveis: caminhos, nomes de saída e constantes |
 | `g19_check.sh` | verificação externa do status (códigos de saída no estilo Nagios) |
-| `cls_common.sh` | symlink para `../../04.dvl/bash/cls_common.sh` (log e rotação), compartilhado com outros projetos |
+| `cls_common.sh` | symlink para `../../cls.common/bash/cls_common.sh` (log e rotação), compartilhado com outros projetos |
 | `test/` | testes (pytest) |
 | `data/` | só 2 imagens de amostra; não é usado em produção |
 
@@ -53,14 +56,18 @@ Para os testes: Python 3 e pytest.
     "generated_epoch": 1794107450,
     "newest_frame_utc": "2026-11-08T03:00:00Z",
     "newest_frame_epoch": 1794106800,
-    "idle_minutes": 0,
+    "animation_newest_frame_utc": "2026-11-08T03:00:00Z",
+    "animation_newest_frame_epoch": 1794106800,
+    "idle_minutes": 10,
     "alert_active": false,
     "work_status": 0
   }
   ```
-  Se `generated_epoch` tiver mais de 25 min, o pipeline parou e a animação não é confiável. O painel deve
-  aplicar essa regra, ou rodar `g19_check.sh [arquivo-ou-URL]`, que sai com 0 OK, 1 WARNING, 2 CRITICAL ou
-  3 UNKNOWN.
+  `idle_minutes` é a idade da imagem mais nova; `animation_newest_frame_*` é a imagem mais nova da animação
+  publicada (`null` com o alerta no lugar). Se `generated_epoch` tiver mais de 25 min, o pipeline parou e a
+  animação não é confiável (CRITICAL). Alerta publicado, dados parados sem alerta, etapas falhando ou animação
+  atrás de `newest_frame_epoch` dão WARNING. O painel deve aplicar essas regras, ou rodar
+  `g19_check.sh [arquivo-ou-URL]`, que sai com 0 OK, 1 WARNING, 2 CRITICAL ou 3 UNKNOWN.
 
 ## Testes
 

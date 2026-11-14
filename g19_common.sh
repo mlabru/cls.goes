@@ -10,16 +10,39 @@
 # etapas, na ordem em que acontecem:
 # 1. download   -- download_new_files: baixa do INPE as imagens que faltam
 # 2. retenção   -- apply_retention_policy: apaga imagens velhas/excedentes
-# 3. animação   -- encode_animation_from_newest_frames: gera MP4 e GIF
+# 3. animação   -- encode_animation_from_newest_frames: gera MP4 e GIF,
+#                  quando as imagens mudaram (is_animation_outdated)
 # 4. watchdog   -- check_data_staleness_and_alert: publica um vídeo de
-#                  alerta se o INPE parar de publicar
+#                  alerta se a imagem mais nova ficar velha demais
 # 5. status     -- write_status_file: publica o status da execução (JSON)
 #                  para o painel detectar o próprio pipeline parado
 #
 # sempre "source"ado (depois de g19_cfg.sh), nunca executado.  Só define
 # funções: nada roda no source.
 #
-# 2026.nov  mlabru  - ffmpeg sempre com -nostdin: rodado de um terminal sob o
+# 2026.nov  mlabru  - estado em vez de evento.  Antes, regerar a animação e o
+#                     relógio do watchdog dependiam de "baixei algo nesta
+#                     execução": um timeout no meio do download ou uma falha
+#                     do ffmpeg deixavam a animação velha para sempre (e o
+#                     alerta podia sair com imagens novas em G19_RAW).
+#                     Agora: compute_idle_minutes mede a idade da imagem
+#                     válida mais nova (find_newest_valid_frame_epoch); a
+#                     animação é regerada quando a lista de imagens difere
+#                     da publicada (is_animation_outdated,
+#                     GS_ANIMATION_FRAMES_FILE); o status inclui
+#                     animation_newest_frame_*.  Sai GS_LAST_EVENT_FILE
+#                     (initialize_last_event_if_missing ->
+#                     initialize_watchdog_start_if_missing)
+#                   - virada do mês: nas primeiras GI_MAX_AGE_MIN do mês
+#                     lista também o mês anterior (list_remote_month_urls)
+#                   - list_remote_files só aceita <GS_REMOTE_NAME_PREFIX>
+#                     <YYYYMMDDhhmm>.<ext>
+#                   - download_one_file com tempo total limitado
+#                     (GI_DOWNLOAD_RETRY_MAX_TIME_SEC)
+#                   - write_file_atomically com temporário oculto (.tmp_*),
+#                     limpo por remove_stale_temporary_files (inclusive em
+#                     G19_STATE)
+#                   - ffmpeg sempre com -nostdin: rodado de um terminal sob o
 #                     timeout (grupo de processos em segundo plano), lia o
 #                     tty, parava com SIGTTIN e a animação esgotava o tempo
 #                   - alerta com fonte explícita (resolve_alert_font_file,
@@ -145,9 +168,11 @@ read_state_file_or_zero()
 } # read_state_file_or_zero
 
 # -------------------------------------------------------------------------------------
-# grava um conteúdo num arquivo de forma atômica: escreve num temporário ao
-# lado e renomeia (mv no mesmo filesystem é atômico).  Quem lê o arquivo vê
-# sempre o conteúdo antigo inteiro ou o novo inteiro, nunca pela metade
+# grava um conteúdo num arquivo de forma atômica: escreve num temporário
+# oculto (".tmp_<nome>.<pid>") ao lado e renomeia (mv no mesmo filesystem é
+# atômico).  Quem lê o arquivo vê sempre o conteúdo antigo inteiro ou o
+# novo inteiro, nunca pela metade, e quem lista o diretório (o painel) não
+# vê o temporário
 #
 # uso: write_file_atomically <arquivo> <conteúdo>
 #
@@ -157,8 +182,15 @@ write_file_atomically()
     local ls_target_file="$1"
     local ls_content="$2"
 
-    printf '%s\n' "${ls_content}" > "${ls_target_file}.tmp"
-    mv "${ls_target_file}.tmp" "${ls_target_file}"
+    local ls_directory="."
+    if [[ "${ls_target_file}" == */* ]]; then
+        ls_directory="${ls_target_file%/*}"
+    fi
+
+    local ls_temporary_file="${ls_directory}/.tmp_${ls_target_file##*/}.$$"
+
+    printf '%s\n' "${ls_content}" > "${ls_temporary_file}"
+    mv "${ls_temporary_file}" "${ls_target_file}"
 
 } # write_file_atomically
 
@@ -183,17 +215,17 @@ build_temporary_output_path()
 } # build_temporary_output_path
 
 # -------------------------------------------------------------------------------------
-# apaga os temporários ocultos (".tmp_*") de G19_RAW e G19_OUT deixados por
-# uma execução interrompida (timeout, kill).  Os de G19_RAW nunca são
-# apagados pela retenção (que os ignora), e os de G19_OUT levam o PID no
-# nome: sem esta limpeza, ficariam para sempre.  Só é seguro com a trava de
-# instância obtida: nenhuma outra execução pode estar escrevendo neles
+# apaga os temporários ocultos (".tmp_*") de G19_RAW, G19_OUT e G19_STATE
+# deixados por uma execução interrompida (timeout, kill).  Os de G19_RAW
+# nunca são apagados pela retenção (que os ignora), e os outros levam o PID
+# no nome: sem esta limpeza, ficariam para sempre.  Só é seguro com a trava
+# de instância obtida: nenhuma outra execução pode estar escrevendo neles
 #
 # uso: remove_stale_temporary_files
 #
 remove_stale_temporary_files()
 {
-    find "${G19_RAW}" "${G19_OUT}" -maxdepth 1 -type f -name '.tmp_*' -delete
+    find "${G19_RAW}" "${G19_OUT}" "${G19_STATE}" -maxdepth 1 -type f -name '.tmp_*' -delete
 
 } # remove_stale_temporary_files
 
@@ -231,6 +263,22 @@ extract_timestamp_from_filename()
 } # extract_timestamp_from_filename
 
 # -------------------------------------------------------------------------------------
+# reescreve um timestamp YYYYMMDDhhmm (UTC) num formato que o "date -d"
+# entende: "202604061750" -> "2026-04-06 17:50 UTC"
+#
+# uso: build_readable_utc_date <YYYYMMDDhhmm>
+# retorno: imprime a data
+#
+build_readable_utc_date()
+{
+    # parameters
+    local ls_timestamp="$1"
+
+    echo "${ls_timestamp:0:4}-${ls_timestamp:4:2}-${ls_timestamp:6:2} ${ls_timestamp:8:2}:${ls_timestamp:10:2} UTC"
+
+} # build_readable_utc_date
+
+# -------------------------------------------------------------------------------------
 # converte um timestamp YYYYMMDDhhmm em UTC para o formato do "touch -t"
 # (YYYYMMDDhhmm.ss) no fuso horário LOCAL, que é o que o touch espera.  O
 # "date -d" também rejeita datas impossíveis (mês 13, 30 de fevereiro...)
@@ -244,12 +292,24 @@ convert_utc_timestamp_to_touch_format()
     # parameters
     local ls_timestamp="$1"
 
-    # "202604061750" -> "2026-04-06 17:50 UTC"
-    local ls_readable_utc_date="${ls_timestamp:0:4}-${ls_timestamp:4:2}-${ls_timestamp:6:2} ${ls_timestamp:8:2}:${ls_timestamp:10:2} UTC"
-
-    date -d "${ls_readable_utc_date}" +"%Y%m%d%H%M.%S" 2>/dev/null
+    date -d "$(build_readable_utc_date "${ls_timestamp}")" +"%Y%m%d%H%M.%S" 2>/dev/null
 
 } # convert_utc_timestamp_to_touch_format
+
+# -------------------------------------------------------------------------------------
+# converte um timestamp YYYYMMDDhhmm em UTC para epoch (segundos)
+#
+# uso: convert_utc_timestamp_to_epoch <YYYYMMDDhhmm>
+# retorno: imprime o epoch e retorna 0; retorna 1 se a data for inválida
+#
+convert_utc_timestamp_to_epoch()
+{
+    # parameters
+    local ls_timestamp="$1"
+
+    date -d "$(build_readable_utc_date "${ls_timestamp}")" +%s 2>/dev/null
+
+} # convert_utc_timestamp_to_epoch
 
 # -------------------------------------------------------------------------------------
 # ajusta a data de modificação (mtime) de uma imagem para o horário de
@@ -292,22 +352,59 @@ set_mtime_from_filename_timestamp()
 # imagens: em hora local (-03), das 21:00 às 23:59 do último dia do mês o
 # diretório listado seria o do mês anterior, sem nenhuma imagem nova
 #
-# uso: build_remote_month_url
-# retorno: imprime a URL, terminada em "/"
+# uso: build_remote_month_url [epoch]
+# retorno: imprime a URL do mês do epoch (padrão: agora), terminada em "/"
 #
 build_remote_month_url()
 {
-    echo "${REMOTE_URL}/$(date -u +%Y/%m)/"
+    # parameters
+    local li_epoch="${1:-}"
+
+    if [[ -z "${li_epoch}" ]]; then
+        echo "${REMOTE_URL}/$(date -u +%Y/%m)/"
+        return 0
+    fi
+
+    echo "${REMOTE_URL}/$(date -u -d "@${li_epoch}" +%Y/%m)/"
 
 } # build_remote_month_url
 
 # -------------------------------------------------------------------------------------
+# lista as URLs dos diretórios remotos a conferir.  Normalmente só o do mês
+# corrente; nas primeiras GI_MAX_AGE_MIN do mês, também o do mês anterior
+# (antes): as últimas imagens do mês anterior, publicadas depois da virada,
+# só estão lá.  Mais tarde que isso, a retenção as apagaria de qualquer jeito
+#
+# uso: list_remote_month_urls [epoch]
+# retorno: imprime uma URL por linha (a do mês anterior primeiro)
+#
+list_remote_month_urls()
+{
+    # parameters
+    local li_now_epoch="${1:-$(date +%s)}"
+
+    # 00:00 UTC do dia 1 do mês corrente
+    local li_month_start_epoch
+    li_month_start_epoch="$(date -u -d "$(date -u -d "@${li_now_epoch}" +%Y-%m-01) 00:00 UTC" +%s)"
+
+    if (( li_now_epoch - li_month_start_epoch < GI_MAX_AGE_MIN * 60 )); then
+        # um segundo antes da virada: o último instante do mês anterior
+        build_remote_month_url "$(( li_month_start_epoch - 1 ))"
+    fi
+
+    build_remote_month_url "${li_now_epoch}"
+
+} # list_remote_month_urls
+
+# -------------------------------------------------------------------------------------
 # lista os nomes das imagens publicadas num diretório remoto, lendo os links
-# href="....jpg" do índice HTML gerado pelo servidor do INPE
+# href="....jpg" do índice HTML gerado pelo servidor do INPE.  Só passam os
+# nomes do produto esperado (<GS_REMOTE_NAME_PREFIX><YYYYMMDDhhmm>.<ext>):
+# lixo no índice, subdiretórios e caminhos absolutos ficam de fora
 #
 # uso: list_remote_files <url do diretório>
-# retorno: imprime um nome por linha, em ordem alfabética (que, pelo formato
-#          dos nomes, é também a ordem cronológica)
+# retorno: imprime um nome por linha, em ordem alfabética (que, como todos
+#          têm o mesmo prefixo, é também a ordem cronológica)
 #
 list_remote_files()
 {
@@ -317,14 +414,14 @@ list_remote_files()
     # 1. baixa o índice HTML
     # 2. extrai os atributos href="<algo>.jpg"
     # 3. fica só com o valor entre aspas
-    # 4. descarta links com "/" (subdiretórios, caminhos absolutos)
+    # 4. só os nomes do produto (sem "/", prefixo e timestamp certos)
     # os timeouts impedem que um servidor mudo prenda a execução
     curl -fsSL --connect-timeout "${GI_CURL_CONNECT_TIMEOUT_SEC}" \
                --max-time "${GI_LIST_MAX_TIME_SEC}" \
                "${ls_directory_url}" \
     | grep -oE 'href="[^"]+\.'"${GS_IMG_EXT}"'"' \
     | cut -d'"' -f2 \
-    | grep -v '/' \
+    | grep -E "^${GS_REMOTE_NAME_PREFIX}[0-9]{12}\.${GS_IMG_EXT}\$" \
     | sort
 
 } # list_remote_files
@@ -428,9 +525,13 @@ download_one_file()
 
     log "[info]: baixando: ${ls_file_name}"
 
+    # --max-time limita cada tentativa; --retry-max-time, o início de novas
+    # tentativas: uma imagem nunca leva mais que a soma dos dois
     if ! curl --fail --silent --show-error \
               --retry 3 --retry-delay 5 \
-              --connect-timeout "${GI_CURL_CONNECT_TIMEOUT_SEC}" --max-time 120 \
+              --retry-max-time "${GI_DOWNLOAD_RETRY_MAX_TIME_SEC}" \
+              --connect-timeout "${GI_CURL_CONNECT_TIMEOUT_SEC}" \
+              --max-time "${GI_DOWNLOAD_MAX_TIME_SEC}" \
               "${ls_directory_url}${ls_file_name}" -o "${ls_temporary_path}"; then
         log "[error]: falha no download de ${ls_file_name}"
         rm -f "${ls_temporary_path}"
@@ -454,39 +555,62 @@ download_one_file()
 } # download_one_file
 
 # -------------------------------------------------------------------------------------
+# lista "<url do diretório> <nome>" das GI_MAX_FILES imagens mais recentes
+# dos diretórios remotos a conferir (ver list_remote_month_urls)
+#
+# uso: list_newest_remote_entries
+# retorno: imprime uma entrada por linha, da mais antiga para a mais nova
+#
+list_newest_remote_entries()
+{
+    local ls_directory_url ls_file_name
+
+    # as URLs não têm espaço; o nome (o 2o campo) define a ordem
+    while IFS= read -r ls_directory_url; do
+        while IFS= read -r ls_file_name; do
+            printf '%s %s\n' "${ls_directory_url}" "${ls_file_name}"
+        done < <(list_remote_files "${ls_directory_url}")
+    done < <(list_remote_month_urls) \
+    | sort -t' ' -k2,2 \
+    | tail -n "${GI_MAX_FILES}"
+
+} # list_newest_remote_entries
+
+# -------------------------------------------------------------------------------------
 # confere as GI_MAX_FILES imagens mais recentes do índice remoto e baixa as
-# que ainda não existem em G19_RAW.  Se baixou alguma, registra o
-# horário em GS_LAST_EVENT_FILE, que é o que o watchdog observa.
+# que ainda não existem em G19_RAW.  Cada imagem baixada é publicada em
+# G19_RAW na hora (ver download_one_file): se a execução for interrompida no
+# meio, o que já chegou fica, e a animação da próxima execução o inclui
+# (ver is_animation_outdated) -- nada aqui depende de a função terminar.
 #
 # uso: download_new_files
 # retorno: 0 sempre (falhas individuais vão para o log); a quantidade de
-#          imagens baixadas fica na global GI_NEW_FILE_COUNT
+#          imagens baixadas fica na global GI_NEW_FILE_COUNT (só para o log)
 #
 download_new_files()
 {
     GI_NEW_FILE_COUNT=0
 
-    # calculada uma vez só: a listagem e os downloads usam o mesmo mês mesmo
-    # se a virada do mês acontecer no meio da rodada
-    local ls_directory_url
-    ls_directory_url="$(build_remote_month_url)"
-
-    log "[info]: verificando novos arquivos em ${ls_directory_url}..."
+    log "[info]: verificando novos arquivos em $(list_remote_month_urls | tr '\n' ' ')..."
 
     # o diretório pode ter sido apagado à mão com o processo rodando
     mkdir -p "${G19_RAW}"
 
-    local larr_remote_files=()
-    mapfile -t larr_remote_files < <(list_remote_files "${ls_directory_url}" \
-                                     | tail -n "${GI_MAX_FILES}")
+    # calculada uma vez só: a listagem e os downloads usam os mesmos
+    # diretórios mesmo se a virada do mês acontecer no meio da rodada
+    local larr_remote_entries=()
+    mapfile -t larr_remote_entries < <(list_newest_remote_entries)
 
-    if (( ${#larr_remote_files[@]} == 0 )); then
+    if (( ${#larr_remote_entries[@]} == 0 )); then
         log "[warn]: nenhuma imagem encontrada no índice remoto (servidor fora do ar?)"
         return 0
     fi
 
-    local ls_file_name
-    for ls_file_name in "${larr_remote_files[@]}"; do
+    local ls_entry ls_directory_url ls_file_name
+    for ls_entry in "${larr_remote_entries[@]}"; do
+        ls_directory_url="${ls_entry%% *}"
+        ls_file_name="${ls_entry#* }"
+
         # já baixada em uma rodada anterior ?
         if [[ -f "${G19_RAW}/${ls_file_name}" ]]; then
             continue
@@ -496,10 +620,6 @@ download_new_files()
             GI_NEW_FILE_COUNT+=1
         fi
     done
-
-    if (( GI_NEW_FILE_COUNT > 0 )); then
-        write_file_atomically "${GS_LAST_EVENT_FILE}" "$(date +%s)"
-    fi
 
     log "[info]: ${GI_NEW_FILE_COUNT} imagem(ns) nova(s) baixada(s)."
 
@@ -613,6 +733,46 @@ list_frames_for_animation()
     printf '%s\n' "${larr_valid_frames[@]}" | tac
 
 } # list_frames_for_animation
+
+# -------------------------------------------------------------------------------------
+# imprime os nomes (sem diretório) dos caminhos recebidos na entrada, um por
+# linha, na mesma ordem.  É a forma gravada em GS_ANIMATION_FRAMES_FILE
+#
+# uso: list_frames_for_animation | strip_directories
+#
+strip_directories()
+{
+    local ls_path
+    while IFS= read -r ls_path; do
+        echo "${ls_path##*/}"
+    done
+
+} # strip_directories
+
+# -------------------------------------------------------------------------------------
+# a animação publicada está desatualizada?  Compara a lista atual de imagens
+# da animação (list_frames_for_animation) com a gravada em
+# GS_ANIMATION_FRAMES_FILE quando MP4 e GIF foram publicados.  Converge
+# sozinho: um encode que falhou, uma execução interrompida no meio do
+# download ou o alerta (que apaga o arquivo) fazem a próxima execução
+# regerar, haja imagem nova ou não
+#
+# uso: is_animation_outdated
+# retorno: 0 se há imagens e a lista difere da publicada; 1 se está em dia
+#          ou se não há imagem nenhuma (não há o que gerar)
+#
+is_animation_outdated()
+{
+    local ls_current_frames
+    ls_current_frames="$(list_frames_for_animation | strip_directories)"
+
+    if [[ -z "${ls_current_frames}" ]]; then
+        return 1
+    fi
+
+    [[ "${ls_current_frames}" != "$(cat "${GS_ANIMATION_FRAMES_FILE}" 2>/dev/null || true)" ]]
+
+} # is_animation_outdated
 
 # -------------------------------------------------------------------------------------
 # cria em G19_TEMP links simbólicos frame_000.jpg, frame_001.jpg, ... para
@@ -792,8 +952,12 @@ write_animation_metrics()
 # recentes de G19_RAW.  Fluxo:
 #   1. lista as imagens (ver list_frames_for_animation)
 #   2. liga (link simbólico) na sequência numerada em G19_TEMP
-#   3. gera o MP4 e, se deu certo, grava as métricas
-#   4. gera o GIF (independente do MP4: uma falha não impede a outra)
+#   3. apaga GS_ANIMATION_FRAMES_FILE: daqui em diante as saídas publicadas
+#      podem deixar de corresponder à lista gravada
+#   4. gera o MP4 e, se deu certo, grava as métricas
+#   5. gera o GIF (independente do MP4: uma falha não impede a outra)
+#   6. só se os dois saíram, grava a lista em GS_ANIMATION_FRAMES_FILE;
+#      senão a próxima execução tenta de novo (ver is_animation_outdated)
 #
 # uso: encode_animation_from_newest_frames
 # retorno: 0 se publicou MP4 e GIF; 1 se não havia imagem ou algum falhou
@@ -820,6 +984,8 @@ encode_animation_from_newest_frames()
         return 1
     fi
 
+    rm -f "${GS_ANIMATION_FRAMES_FILE}"
+
     local li_rc=0
     # alguma saída (MP4 ou GIF) foi substituída pela animação ?
     local ls_published=false
@@ -843,6 +1009,11 @@ encode_animation_from_newest_frames()
         mark_alert_inactive
     fi
 
+    if (( li_rc == 0 )); then
+        write_file_atomically "${GS_ANIMATION_FRAMES_FILE}" \
+                              "$(printf '%s\n' "${larr_frames[@]}" | strip_directories)"
+    fi
+
     log "[info]: animação concluída (${GI_LINKED_FRAME_COUNT} frames)."
 
     return "${li_rc}"
@@ -854,43 +1025,106 @@ encode_animation_from_newest_frames()
 # ═════════════════════════════════════════════════════════════════════════════════════
 
 # -------------------------------------------------------------------------------------
-# na primeira execução numa máquina nova (sem GS_LAST_EVENT_FILE), começa a
-# contar a partir de agora.  Sem isso, a ausência do arquivo valeria como
-# "última imagem em 1970" e o alerta sairia na hora, antes de o pipeline ter
-# tido a chance de baixar qualquer coisa.  Se o feed estiver mesmo fora, o
-# alerta sai depois de GI_TIMEOUT_MIN, como em qualquer parada.  Com o
-# arquivo presente (mesmo antigo, ex.: máquina religada depois de horas),
-# nada muda: os dados estão de fato parados
+# lê o epoch gravado em GS_WATCHDOG_START_FILE
 #
-# uso: initialize_last_event_if_missing
+# uso: read_watchdog_start_epoch
+# retorno: imprime o epoch e retorna 0; retorna 1 se o arquivo não existe ou
+#          não tem um número (ex.: ficou vazio com o disco cheio)
 #
-initialize_last_event_if_missing()
+read_watchdog_start_epoch()
 {
-    if [[ -f "${GS_LAST_EVENT_FILE}" ]]; then
+    local ls_epoch
+    ls_epoch="$(cat "${GS_WATCHDOG_START_FILE}" 2>/dev/null)" || return 1
+
+    [[ "${ls_epoch}" =~ ^[0-9]+$ ]] || return 1
+
+    echo "${ls_epoch}"
+
+} # read_watchdog_start_epoch
+
+# -------------------------------------------------------------------------------------
+# na primeira execução numa máquina nova (sem GS_WATCHDOG_START_FILE, ou
+# com ele ilegível), grava "agora" como início da contagem.  Sem isso, uma
+# máquina sem nenhuma imagem valeria como "última imagem em 1970" e o
+# alerta sairia na hora, antes de o pipeline ter tido a chance de baixar
+# qualquer coisa.  Se o feed estiver mesmo fora, o alerta sai depois de
+# GI_TIMEOUT_MIN, como em qualquer parada.  Com o arquivo presente (mesmo
+# antigo, ex.: máquina religada depois de horas), nada muda
+#
+# uso: initialize_watchdog_start_if_missing
+#
+initialize_watchdog_start_if_missing()
+{
+    if read_watchdog_start_epoch > /dev/null; then
         return 0
     fi
 
     log "[info]: primeira execução: contagem do watchdog começa agora."
-    write_file_atomically "${GS_LAST_EVENT_FILE}" "$(date +%s)"
+    write_file_atomically "${GS_WATCHDOG_START_FILE}" "$(date +%s)"
 
-} # initialize_last_event_if_missing
+} # initialize_watchdog_start_if_missing
 
 # -------------------------------------------------------------------------------------
-# calcula há quantos minutos nenhuma imagem nova chega (desde o horário
-# gravado em GS_LAST_EVENT_FILE por download_new_files)
+# horário de captura (mtime, ver set_mtime_from_filename_timestamp) da
+# imagem VÁLIDA mais nova de G19_RAW -- a mesma que abriria a animação
+#
+# uso: find_newest_valid_frame_epoch
+# retorno: imprime o epoch e retorna 0; retorna 1 se não há imagem válida
+#
+find_newest_valid_frame_epoch()
+{
+    local ls_frame_path
+    while IFS= read -r ls_frame_path; do
+        if is_image_invalid "${ls_frame_path}"; then
+            continue
+        fi
+
+        stat -c %Y "${ls_frame_path}"
+        return 0
+    done < <(list_local_frames_newest_first)
+
+    return 1
+
+} # find_newest_valid_frame_epoch
+
+# -------------------------------------------------------------------------------------
+# calcula a idade, em minutos, dos dados disponíveis: desde a captura da
+# imagem válida mais nova de G19_RAW.  É estado, não evento: não importa
+# quando nem se a imagem foi baixada nesta execução.  A referência é o
+# início do watchdog (GS_WATCHDOG_START_FILE) quando não há imagem (a
+# retenção apagou todas, ou máquina nova) ou ela é anterior a ele
 #
 # uso: compute_idle_minutes
-# retorno: imprime o número de minutos (inteiro)
+# retorno: imprime o número de minutos (inteiro, >= 0)
 #
 compute_idle_minutes()
 {
-    local li_now_epoch li_last_event_epoch
+    local li_now_epoch li_reference_epoch li_frame_epoch
     li_now_epoch="$(date +%s)"
-    li_last_event_epoch="$(read_state_file_or_zero "${GS_LAST_EVENT_FILE}")"
+    li_reference_epoch="$(read_watchdog_start_epoch || echo 0)"
 
-    echo $(( (li_now_epoch - li_last_event_epoch) / 60 ))
+    if li_frame_epoch="$(find_newest_valid_frame_epoch)" && \
+       (( li_frame_epoch > li_reference_epoch )); then
+        li_reference_epoch="${li_frame_epoch}"
+    fi
+
+    # imagem "do futuro" (relógio do host atrasado): idade 0
+    local li_idle_minutes=$(( (li_now_epoch - li_reference_epoch) / 60 ))
+    echo $(( li_idle_minutes < 0 ? 0 : li_idle_minutes ))
 
 } # compute_idle_minutes
+
+# -------------------------------------------------------------------------------------
+# os dados estão parados (imagem mais nova com mais de GI_TIMEOUT_MIN)?
+#
+# uso: is_data_stale
+# retorno: 0 se parados, 1 se em dia
+#
+is_data_stale()
+{
+    (( $(compute_idle_minutes) > GI_TIMEOUT_MIN ))
+
+} # is_data_stale
 
 # -------------------------------------------------------------------------------------
 # grava idle_minutes=<n> no arquivo de métricas, preservando as outras
@@ -1069,9 +1303,25 @@ encode_unavailable_alert_video()
 } # encode_unavailable_alert_video
 
 # -------------------------------------------------------------------------------------
+# registra em GS_ALERT_ACTIVE_FILE que o vídeo de alerta está publicado e
+# apaga GS_ANIMATION_FRAMES_FILE: MP4 e GIF não são mais a animação, e a
+# próxima execução com dados em dia tem de regerá-la (ver
+# is_animation_outdated)
+#
+# uso: mark_alert_active
+#
+mark_alert_active()
+{
+    write_file_atomically "${GS_ALERT_ACTIVE_FILE}" "1"
+    rm -f "${GS_ANIMATION_FRAMES_FILE}"
+
+} # mark_alert_active
+
+# -------------------------------------------------------------------------------------
 # uma verificação do watchdog:
-#   0. primeira execução: começa a contar agora (initialize_last_event_if_missing)
-#   1. calcula há quantos minutos não chega imagem e grava em idle_minutes=
+#   0. primeira execução: começa a contar agora
+#      (initialize_watchdog_start_if_missing)
+#   1. calcula a idade da imagem mais nova e grava em idle_minutes=
 #   2. dados recentes -> termina
 #   3. alerta já publicado -> termina (não recodifica a cada execução)
 #   4. publica o vídeo de alerta e marca o alerta como ativo
@@ -1085,7 +1335,7 @@ encode_unavailable_alert_video()
 #
 check_data_staleness_and_alert()
 {
-    initialize_last_event_if_missing
+    initialize_watchdog_start_if_missing
 
     local li_idle_minutes
     li_idle_minutes="$(compute_idle_minutes)"
@@ -1100,10 +1350,10 @@ check_data_staleness_and_alert()
         return 0
     fi
 
-    log "[warn]: sem dados há ${li_idle_minutes} min -> publicando vídeo de alerta."
+    log "[warn]: imagem mais nova com ${li_idle_minutes} min -> publicando vídeo de alerta."
 
     if encode_unavailable_alert_video; then
-        write_file_atomically "${GS_ALERT_ACTIVE_FILE}" "1"
+        mark_alert_active
     fi
 
 } # check_data_staleness_and_alert
@@ -1128,6 +1378,46 @@ format_epoch_as_utc_iso()
 } # format_epoch_as_utc_iso
 
 # -------------------------------------------------------------------------------------
+# horário de captura da imagem mais nova da animação publicada: a última
+# linha de GS_ANIMATION_FRAMES_FILE, convertida pelo timestamp do nome (a
+# imagem em si pode já ter sido apagada pela retenção)
+#
+# uso: find_animation_newest_frame_epoch
+# retorno: imprime o epoch e retorna 0; retorna 1 se não há animação
+#          publicada (alerta no lugar, falha parcial, primeira execução)
+#
+find_animation_newest_frame_epoch()
+{
+    local ls_newest_frame ls_timestamp
+    ls_newest_frame="$(tail -n 1 "${GS_ANIMATION_FRAMES_FILE}" 2>/dev/null)" || return 1
+    ls_timestamp="$(extract_timestamp_from_filename "${ls_newest_frame}")" || return 1
+
+    convert_utc_timestamp_to_epoch "${ls_timestamp}"
+
+} # find_animation_newest_frame_epoch
+
+# -------------------------------------------------------------------------------------
+# imprime um epoch como os dois valores JSON "<campo>_utc" e "<campo>_epoch"
+# do status: '"2026-11-08T02:30:00Z" 1794105000', ou 'null null' sem epoch
+#
+# uso: format_epoch_as_json_pair [epoch]
+# retorno: imprime os dois valores separados por espaço
+#
+format_epoch_as_json_pair()
+{
+    # parameters
+    local li_epoch="${1:-}"
+
+    if [[ -z "${li_epoch}" ]]; then
+        echo "null null"
+        return 0
+    fi
+
+    echo "\"$(format_epoch_as_utc_iso "${li_epoch}")\" ${li_epoch}"
+
+} # format_epoch_as_json_pair
+
+# -------------------------------------------------------------------------------------
 # publica em G19_OUT o status desta execução (GOES1913_STATUS), em JSON, ao
 # lado do MP4 e do GIF.  É reescrito a CADA execução, haja imagem nova ou
 # não: se "generated_epoch" envelhecer, o próprio pipeline parou (cron fora,
@@ -1135,9 +1425,14 @@ format_epoch_as_utc_iso()
 # pipeline, não tem como alertar.  Quem decide é o leitor (painel,
 # g19_check.sh).  Campos:
 #   generated_utc/_epoch     -- quando esta execução terminou
-#   newest_frame_utc/_epoch  -- captura da imagem mais nova em G19_RAW (null
-#                               se não há nenhuma)
-#   idle_minutes             -- minutos sem imagem nova (ver watchdog)
+#   newest_frame_utc/_epoch  -- captura da imagem válida mais nova em G19_RAW
+#                               (null se não há nenhuma)
+#   animation_newest_frame_utc/_epoch
+#                            -- captura da imagem mais nova da animação
+#                               publicada (null: alerta no lugar ou animação
+#                               incompleta).  Atrás de newest_frame_*: a
+#                               animação não acompanhou os dados
+#   idle_minutes             -- idade da imagem mais nova (ver watchdog)
 #   alert_active             -- o vídeo de alerta está publicado
 #   work_status              -- status das etapas de trabalho (0 = ok,
 #                               124/137 = tempo esgotado)
@@ -1152,17 +1447,15 @@ write_status_file()
     local li_now_epoch
     li_now_epoch="$(date +%s)"
 
-    # imagem mais nova: o mtime é o horário de captura (ver
-    # set_mtime_from_filename_timestamp).  mapfile em vez de "| head": o
-    # head fecharia o pipe antes do fim e o pipefail acusaria erro
-    local larr_frames=()
-    mapfile -t larr_frames < <(list_local_frames_newest_first)
+    # imagem mais nova em G19_RAW e na animação publicada ("|| true": sem
+    # imagem, fica vazio e vira null)
+    local ls_newest_frame_utc ls_newest_frame_epoch
+    read -r ls_newest_frame_utc ls_newest_frame_epoch \
+         <<< "$(format_epoch_as_json_pair "$(find_newest_valid_frame_epoch || true)")"
 
-    local ls_newest_frame_epoch="null" ls_newest_frame_utc="null"
-    if (( ${#larr_frames[@]} > 0 )); then
-        ls_newest_frame_epoch="$(stat -c %Y "${larr_frames[0]}")"
-        ls_newest_frame_utc="\"$(format_epoch_as_utc_iso "${ls_newest_frame_epoch}")\""
-    fi
+    local ls_animation_frame_utc ls_animation_frame_epoch
+    read -r ls_animation_frame_utc ls_animation_frame_epoch \
+         <<< "$(format_epoch_as_json_pair "$(find_animation_newest_frame_epoch || true)")"
 
     local ls_alert_active=false
     if [[ "$(read_state_file_or_zero "${GS_ALERT_ACTIVE_FILE}")" == "1" ]]; then
@@ -1177,11 +1470,14 @@ write_status_file()
   "generated_epoch": %s,
   "newest_frame_utc": %s,
   "newest_frame_epoch": %s,
+  "animation_newest_frame_utc": %s,
+  "animation_newest_frame_epoch": %s,
   "idle_minutes": %s,
   "alert_active": %s,
   "work_status": %s
 }' "$(format_epoch_as_utc_iso "${li_now_epoch}")" "${li_now_epoch}" \
    "${ls_newest_frame_utc}" "${ls_newest_frame_epoch}" \
+   "${ls_animation_frame_utc}" "${ls_animation_frame_epoch}" \
    "${li_idle_minutes}" "${ls_alert_active}" "${li_work_status}")"
 
 } # write_status_file
