@@ -8,6 +8,7 @@ testes das funções bash de g19_common.sh, chamadas via subprocess: carrega
 g19_cfg.sh + g19_common.sh com G19_PATH apontando para um diretório
 temporário (nada toca a produção) e executa uma função.
 
+2026.nov  mlabru  alerta sobre a última animação; sem o arquivo de métricas
 2026.nov  mlabru  estado em vez de evento: idade pela imagem mais nova,
                   animação regerada quando a lista de imagens muda,
                   status com animation_newest_frame_*, virada do mês, nomes
@@ -221,25 +222,6 @@ def test_list_frames_for_animation_so_corrompidas_lista_vazia(tmp_path):
 
     assert 0 == lproc.returncode, lproc.stderr
     assert "" == lproc.stdout.strip()
-
-def test_update_idle_minutes_in_metrics_preserva_as_outras_chaves(tmp_path):
-    lproc = _run_bash(tmp_path, 'write_animation_metrics 7; '
-                                'update_idle_minutes_in_metrics 3; '
-                                'update_idle_minutes_in_metrics 5; '
-                                'cat "${G19_METRICS}"')
-
-    assert 0 == lproc.returncode, lproc.stderr
-
-    llst_lines = lproc.stdout.splitlines()
-    assert "frames=7" == llst_lines[0]
-    # last_update em UTC ISO 8601, legível por programa
-    lmatch = re.fullmatch(r"last_update=(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)", llst_lines[1])
-    assert lmatch, llst_lines[1]
-    ldt_update = datetime.datetime.strptime(lmatch[1], "%Y-%m-%dT%H:%M:%SZ") \
-                         .replace(tzinfo=datetime.timezone.utc)
-    assert abs(time.time() - ldt_update.timestamp()) < 60
-    assert "idle_minutes=5" == llst_lines[2]
-    assert 3 == len(llst_lines)
 
 def test_build_remote_month_url_usa_mes_utc(tmp_path):
     # 2026-12-01 00:30 UTC = 2026-11-30 21:30 em -03: o mês certo é 12
@@ -1101,5 +1083,102 @@ def test_write_file_atomically_usa_temporario_oculto_limpo_depois(tmp_path):
 
     assert 0 == lproc.returncode, lproc.stderr
     assert "" == lproc.stdout.strip()
+
+# ─────────────────────────────────────────────────────────────────────────────────────
+# alerta sobre a última animação
+# ─────────────────────────────────────────────────────────────────────────────────────
+
+def _write_old_frames(fpth_app_root: pathlib.Path, fby_content: bytes | None = MBY_VALID_IMAGE) -> int:
+    """
+    grava em raw/ duas imagens de 2026-11-08 (02:20 e 02:30 UTC), com o mtime
+    da captura: dados parados.  fby_content None = quadros sintéticos reais
+    (ffmpeg, 400x302)
+
+    :returns: o epoch da mais nova
+    """
+    lpth_raw = _raw_dir(fpth_app_root)
+    lpth_raw.mkdir(parents=True, exist_ok=True)
+
+    li_newest = int(datetime.datetime(2026, 11, 8, 2, 30, tzinfo=datetime.timezone.utc).timestamp())
+    for li_epoch in (li_newest - 600, li_newest):
+        lpth_frame = lpth_raw / f"S11161213_{datetime.datetime.fromtimestamp(li_epoch, datetime.timezone.utc):%Y%m%d%H%M}.jpg"
+        if fby_content is None:
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi",
+                            "-i", "testsrc=size=400x302:rate=1", "-frames:v", "1", str(lpth_frame)],
+                           check=True)
+        else:
+            lpth_frame.write_bytes(fby_content)
+        os.utime(lpth_frame, (li_epoch, li_epoch))
+
+    return li_newest
+
+def test_build_alert_overlay_text_escapa_os_dois_pontos(tmp_path):
+    li_epoch = int(datetime.datetime(2026, 11, 8, 2, 30, tzinfo=datetime.timezone.utc).timestamp())
+
+    lproc = _run_bash(tmp_path, f'build_alert_overlay_text {li_epoch}', {"TZ": "<-03>3"})
+
+    assert 0 == lproc.returncode, lproc.stderr
+    # hora em UTC, ":" escapado para o drawtext
+    assert "SEM ATUALIZACAO - ULTIMA IMAGEM 08/11 02\\:30 UTC" == lproc.stdout.strip()
+
+def test_alerta_sobre_a_animacao_quando_ha_imagens(tmp_path):
+    _write_old_frames(tmp_path)
+
+    # ffmpeg falso que registra os argumentos na saída
+    lproc = _run_bash(tmp_path, 'ffmpeg() { echo "$*" > "${@: -1}"; }; '
+                                'echo 0 > "${GS_WATCHDOG_START_FILE}"; '
+                                'check_data_staleness_and_alert; '
+                                'cat "${GS_ALERT_ACTIVE_FILE}"')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert "1" == lproc.stdout.strip()
+    assert "alerta publicado sobre a última animação" in lproc.stderr
+
+    lpth_out = _base_dir(tmp_path) / "output"
+    for ls_name in ("goes1913.mp4", "goes1913.gif"):
+        ls_args = (lpth_out / ls_name).read_text()
+        # as imagens da animação (não o fundo lavfi), com a faixa e a hora
+        assert "frame_%03d.jpg" in ls_args
+        assert "lavfi" not in ls_args
+        assert "drawbox=" in ls_args
+        assert "ULTIMA IMAGEM 08/11 02\\:30 UTC" in ls_args
+
+def test_alerta_sobre_a_animacao_falha_cai_no_fundo_solido(tmp_path):
+    _write_old_frames(tmp_path)
+
+    # ffmpeg que falha com a faixa (drawbox) e funciona no resto
+    lproc = _run_bash(tmp_path, 'ffmpeg() { [[ "$*" == *drawbox* ]] && return 1; echo "$*" > "${@: -1}"; }; '
+                                'echo 0 > "${GS_WATCHDOG_START_FILE}"; '
+                                'check_data_staleness_and_alert; '
+                                'cat "${GS_ALERT_ACTIVE_FILE}"')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert "1" == lproc.stdout.strip()
+    assert "alerta de fundo sólido" in lproc.stderr
+    assert "c=black" in (_base_dir(tmp_path) / "output" / "goes1913.mp4").read_text()
+
+@needs_ffmpeg
+def test_alerta_sobre_a_animacao_no_ffmpeg_real(tmp_path):
+    lproc = _run_bash(tmp_path, 'resolve_alert_font_file || echo sem-fonte')
+    if "sem-fonte" in lproc.stdout:
+        pytest.skip("nenhuma fonte instalada neste host")
+
+    _write_old_frames(tmp_path, None)
+
+    # quadros sintéticos são pequenos: desliga o filtro de imagens corrompidas
+    lproc = _run_bash(tmp_path, 'GI_MIN_IMAGE_BYTES=0; '
+                                'echo 0 > "${GS_WATCHDOG_START_FILE}"; '
+                                'check_data_staleness_and_alert; '
+                                'cat "${GS_ALERT_ACTIVE_FILE}"')
+
+    assert 0 == lproc.returncode, lproc.stderr
+    assert "1" == lproc.stdout.strip()
+    assert "alerta publicado sobre a última animação" in lproc.stderr
+
+    # o tamanho das imagens (não o 800x600 do fundo sólido)
+    lpth_out = _base_dir(tmp_path) / "output"
+    assert (400, 302) == _probe_size(lpth_out / "goes1913.mp4")
+    assert (400, 302) == _probe_size(lpth_out / "goes1913.gif")
+    assert not (_base_dir(tmp_path) / "temp" / "palette.png").exists()
 
 # < the end >──────────────────────────────────────────────────────────────────────────

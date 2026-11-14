@@ -10,8 +10,9 @@ A cada execução (cron, a cada 10 min) o pipeline:
 3. se as imagens mudaram desde a animação publicada, gera `goes1913.mp4` e `goes1913.gif` (2 quadros/s,
    1096 px de largura). Uma animação que falhou ou foi interrompida é refeita na execução seguinte, mesmo sem
    imagem nova;
-4. se a imagem mais nova tiver mais de 30 min (horário de captura), troca os dois por um vídeo
-   "IMAGEM GOES-19 INDISPONIVEL";
+4. se a imagem mais nova tiver mais de 30 min (horário de captura), troca os dois pela mesma animação com uma
+   faixa vermelha no topo, "SEM ATUALIZACAO - ULTIMA IMAGEM DD/MM hh:mm UTC", e moldura. Sem imagem nenhuma
+   (a retenção apagou todas), o alerta é uma tela preta "IMAGEM GOES-19 INDISPONIVEL";
 5. publica `goes1913_status.json`, que permite detectar o próprio pipeline parado.
 
 ## Arquivos
@@ -30,7 +31,7 @@ A cada execução (cron, a cada 10 min) o pipeline:
 
 `bash`, coreutils (inclusive `timeout`), `curl`, `ffmpeg` e `flock`. Para o texto do alerta, o ffmpeg precisa do filtro
 `drawtext` (libfreetype) e de uma fonte: `GS_ALERT_FONT_FILE` em `g19_cfg.sh`, ou a que o `fc-match` achar, ou DejaVu/
-Liberation nos caminhos comuns. Sem isso, o alerta sai sem texto, com fundo vermelho-escuro.
+Liberation nos caminhos comuns. Sem isso, o alerta sai sem texto, numa tela vermelho-escura.
 Para os testes: Python 3 e pytest.
 
 ## Instalação

@@ -27,7 +27,9 @@
 # corrente em vez da do anterior.  Ajuste o 3 ao atraso observado no log):
 #   3-59/10 * * * * /home/<usuário>/Public/g19_run.sh > /dev/null 2>&1
 #
-# 2026.nov  mlabru  - estado em vez de evento: a animação é regerada quando
+# 2026.nov  mlabru  - sai o touch de G19_METRICS (o arquivo de métricas
+#                     foi removido)
+#                   - estado em vez de evento: a animação é regerada quando
 #                     as imagens diferem das publicadas
 #                     (is_animation_outdated), não só quando chegou imagem
 #                     nesta execução -- um timeout ou um ffmpeg que falhou
@@ -204,7 +206,7 @@ main()
 
     # 1. diretórios
     ensure_directories
-    touch "${G19_LOG}" "${G19_METRICS}"
+    touch "${G19_LOG}"
 
     log "-----------------------------------------------------------------"
     log "[info]: iniciando execução GOES-19 (cron, host=$(hostname))..."

@@ -20,7 +20,18 @@
 # sempre "source"ado (depois de g19_cfg.sh), nunca executado.  Só define
 # funções: nada roda no source.
 #
-# 2026.nov  mlabru  - estado em vez de evento.  Antes, regerar a animação e o
+# 2026.nov  mlabru  - alerta sobre a última animação
+#                     (encode_overlay_alert_video_pair): as imagens de
+#                     G19_RAW com uma faixa "SEM ATUALIZACAO - ULTIMA IMAGEM
+#                     <hora>" e moldura, em vez da tela preta, que fica só
+#                     como reserva (sem imagem, ou se a faixa falhar).  Os
+#                     encoders da animação e do alerta compartilham
+#                     encode_sequence_to_mp4/_gif (build_frame_filter); a
+#                     publicação do par, publish_video_pair
+#                   - saem write_animation_metrics e
+#                     update_idle_minutes_in_metrics (G19_METRICS): ninguém
+#                     lia o .g19_metrics.txt; o status JSON publica o mesmo
+#                   - estado em vez de evento.  Antes, regerar a animação e o
 #                     relógio do watchdog dependiam de "baixei algo nesta
 #                     execução": um timeout no meio do download ou uma falha
 #                     do ffmpeg deixavam a animação velha para sempre (e o
@@ -829,19 +840,37 @@ build_scale_filter()
 } # build_scale_filter
 
 # -------------------------------------------------------------------------------------
-# gera o MP4 a partir da sequência de G19_TEMP e o publica em G19_OUT.  O
-# ffmpeg escreve num temporário e só o "mv" final substitui o MP4 publicado:
-# o painel nunca lê um vídeo pela metade, e um erro não apaga o anterior
+# monta o filtro de vídeo dos quadros: a redução (build_scale_filter) e,
+# se houver, um filtro aplicado depois dela (ex.: a faixa do alerta, ver
+# build_alert_overlay_filter)
 #
-# uso: encode_mp4_from_sequence
-# retorno: 0 se publicou, 1 se o ffmpeg falhou
+# uso: build_frame_filter [filtro extra]
+# retorno: imprime o filtro
 #
-encode_mp4_from_sequence()
+build_frame_filter()
 {
-    local ls_temporary_mp4
-    ls_temporary_mp4="$(build_temporary_output_path animation mp4)"
+    # parameters
+    local ls_extra_filter="${1:-}"
 
-    # scale: reduz a GI_ANIMATION_WIDTH (ver build_scale_filter)
+    echo "$(build_scale_filter)${ls_extra_filter:+,${ls_extra_filter}}"
+
+} # build_frame_filter
+
+# -------------------------------------------------------------------------------------
+# gera um MP4 a partir da sequência numerada de G19_TEMP (ver
+# link_frames_to_numbered_sequence).  Não publica: quem chama escreve num
+# temporário (build_temporary_output_path) e decide o "mv"
+#
+# uso: encode_sequence_to_mp4 <arquivo de saída> [filtro extra]
+# retorno: 0 se gerou; 1 se o ffmpeg falhou (a saída é apagada)
+#
+encode_sequence_to_mp4()
+{
+    # parameters
+    local ls_output_path="$1"
+    local ls_extra_filter="${2:-}"
+
+    # filtro: reduz a GI_ANIMATION_WIDTH (+ o extra, ver build_frame_filter)
     # libx264 + yuv420p: compatível com qualquer navegador
     # -crf: qualidade (GI_MP4_CRF)
     # +faststart: o vídeo começa a tocar antes de baixar inteiro
@@ -852,47 +881,47 @@ encode_mp4_from_sequence()
     if ! ffmpeg -nostdin -y -loglevel error \
                 -framerate "${GI_ANIMATION_FPS}" \
                 -i "${G19_TEMP}/frame_%03d.${GS_IMG_EXT}" \
-                -vf "$(build_scale_filter)" \
+                -vf "$(build_frame_filter "${ls_extra_filter}")" \
                 -c:v libx264 \
                 -crf "${GI_MP4_CRF}" \
                 -pix_fmt yuv420p \
                 -movflags +faststart \
                 -vsync cfr \
-                "${ls_temporary_mp4}"; then
+                "${ls_output_path}"; then
         log "[error]: ffmpeg falhou na geração do MP4"
-        rm -f "${ls_temporary_mp4}"
+        rm -f "${ls_output_path}"
         return 1
     fi
 
-    mv "${ls_temporary_mp4}" "${G19_OUT}/${GOES1913_MP4}"
-
-} # encode_mp4_from_sequence
+} # encode_sequence_to_mp4
 
 # -------------------------------------------------------------------------------------
-# gera o GIF a partir da sequência de G19_TEMP e o publica em G19_OUT.  São
-# duas chamadas ao ffmpeg: a 1a calcula uma paleta de 256 cores sob medida
-# para estes frames (palette.png) e a 2a converte usando essa paleta -- fica
-# bem mais nítido do que a paleta genérica.  Publica via temporário + mv,
-# como o MP4.
+# gera um GIF a partir da sequência numerada de G19_TEMP.  São duas chamadas
+# ao ffmpeg: a 1a calcula uma paleta de 256 cores sob medida para estes
+# frames (palette.png) e a 2a converte usando essa paleta -- fica bem mais
+# nítido do que a paleta genérica.  Não publica (ver encode_sequence_to_mp4)
 #
-# uso: encode_gif_from_sequence
-# retorno: 0 se publicou, 1 se o ffmpeg falhou
+# uso: encode_sequence_to_gif <arquivo de saída> [filtro extra]
+# retorno: 0 se gerou; 1 se o ffmpeg falhou (a saída é apagada)
 #
-encode_gif_from_sequence()
+encode_sequence_to_gif()
 {
-    local ls_palette_path="${G19_TEMP}/palette.png"
-    local ls_scale_filter ls_temporary_gif
-    ls_scale_filter="$(build_scale_filter)"
-    ls_temporary_gif="$(build_temporary_output_path animation gif)"
+    # parameters
+    local ls_output_path="$1"
+    local ls_extra_filter="${2:-}"
 
-    # a paleta é calculada sobre os quadros JÁ reduzidos, como serão usados
+    local ls_palette_path="${G19_TEMP}/palette.png"
+    local ls_frame_filter
+    ls_frame_filter="$(build_frame_filter "${ls_extra_filter}")"
+
+    # a paleta é calculada sobre os quadros JÁ filtrados, como serão usados
     if ! ffmpeg -nostdin -y -loglevel error \
                 -framerate "${GI_ANIMATION_FPS}" \
                 -i "${G19_TEMP}/frame_%03d.${GS_IMG_EXT}" \
-                -vf "${ls_scale_filter},palettegen" \
+                -vf "${ls_frame_filter},palettegen" \
                 "${ls_palette_path}"; then
         log "[error]: ffmpeg falhou na geração da paleta do GIF"
-        rm -f "${ls_temporary_gif}"
+        rm -f "${ls_output_path}" "${ls_palette_path}"
         return 1
     fi
 
@@ -900,15 +929,49 @@ encode_gif_from_sequence()
                 -framerate "${GI_ANIMATION_FPS}" \
                 -i "${G19_TEMP}/frame_%03d.${GS_IMG_EXT}" \
                 -i "${ls_palette_path}" \
-                -filter_complex "${ls_scale_filter}[x];[x][1:v]paletteuse" \
-                "${ls_temporary_gif}"; then
+                -filter_complex "${ls_frame_filter}[x];[x][1:v]paletteuse" \
+                "${ls_output_path}"; then
         log "[error]: ffmpeg falhou na geração do GIF"
-        rm -f "${ls_temporary_gif}" "${ls_palette_path}"
+        rm -f "${ls_output_path}" "${ls_palette_path}"
         return 1
     fi
 
     # a paleta só serve para este GIF
     rm -f "${ls_palette_path}"
+
+} # encode_sequence_to_gif
+
+# -------------------------------------------------------------------------------------
+# gera o MP4 da animação e o publica em G19_OUT.  O ffmpeg escreve num
+# temporário e só o "mv" final substitui o MP4 publicado: o painel nunca lê
+# um vídeo pela metade, e um erro não apaga o anterior
+#
+# uso: encode_mp4_from_sequence
+# retorno: 0 se publicou, 1 se o ffmpeg falhou
+#
+encode_mp4_from_sequence()
+{
+    local ls_temporary_mp4
+    ls_temporary_mp4="$(build_temporary_output_path animation mp4)"
+
+    encode_sequence_to_mp4 "${ls_temporary_mp4}" || return 1
+
+    mv "${ls_temporary_mp4}" "${G19_OUT}/${GOES1913_MP4}"
+
+} # encode_mp4_from_sequence
+
+# -------------------------------------------------------------------------------------
+# gera o GIF da animação e o publica em G19_OUT (temporário + mv, como o MP4)
+#
+# uso: encode_gif_from_sequence
+# retorno: 0 se publicou, 1 se o ffmpeg falhou
+#
+encode_gif_from_sequence()
+{
+    local ls_temporary_gif
+    ls_temporary_gif="$(build_temporary_output_path animation gif)"
+
+    encode_sequence_to_gif "${ls_temporary_gif}" || return 1
 
     mv "${ls_temporary_gif}" "${G19_OUT}/${GOES1913_GIF}"
 
@@ -928,33 +991,13 @@ mark_alert_inactive()
 } # mark_alert_inactive
 
 # -------------------------------------------------------------------------------------
-# substitui o arquivo de métricas pelo resultado da última animação
-# (frames=, last_update=).  O idle_minutes= some por um instante: o watchdog,
-# que roda logo depois na mesma execução, o recoloca.  last_update é UTC ISO
-# 8601 (2026-11-08T02:30:00Z), legível por programa e igual em qualquer
-# locale/fuso
-#
-# uso: write_animation_metrics <quantidade de frames>
-#
-write_animation_metrics()
-{
-    # parameters
-    local li_frame_count="$1"
-
-    write_file_atomically "${G19_METRICS}" \
-                          "$(printf 'frames=%s\nlast_update=%s' "${li_frame_count}" \
-                                    "$(format_epoch_as_utc_iso "$(date +%s)")")"
-
-} # write_animation_metrics
-
-# -------------------------------------------------------------------------------------
 # gera e publica a animação (MP4 + GIF) com as GI_MAX_FILES imagens mais
 # recentes de G19_RAW.  Fluxo:
 #   1. lista as imagens (ver list_frames_for_animation)
 #   2. liga (link simbólico) na sequência numerada em G19_TEMP
 #   3. apaga GS_ANIMATION_FRAMES_FILE: daqui em diante as saídas publicadas
 #      podem deixar de corresponder à lista gravada
-#   4. gera o MP4 e, se deu certo, grava as métricas
+#   4. gera o MP4
 #   5. gera o GIF (independente do MP4: uma falha não impede a outra)
 #   6. só se os dois saíram, grava a lista em GS_ANIMATION_FRAMES_FILE;
 #      senão a próxima execução tenta de novo (ver is_animation_outdated)
@@ -991,7 +1034,6 @@ encode_animation_from_newest_frames()
     local ls_published=false
 
     if encode_mp4_from_sequence; then
-        write_animation_metrics "${GI_LINKED_FRAME_COUNT}"
         ls_published=true
     else
         li_rc=1
@@ -1090,22 +1132,22 @@ find_newest_valid_frame_epoch()
 # -------------------------------------------------------------------------------------
 # calcula a idade, em minutos, dos dados disponíveis: desde a captura da
 # imagem válida mais nova de G19_RAW.  É estado, não evento: não importa
-# quando nem se a imagem foi baixada nesta execução.  A referência é o
-# início do watchdog (GS_WATCHDOG_START_FILE) quando não há imagem (a
-# retenção apagou todas, ou máquina nova) ou ela é anterior a ele
+# quando nem se a imagem foi baixada nesta execução.  Só sem imagem
+# nenhuma (a retenção apagou todas, ou máquina nova) a referência é o início
+# do watchdog (GS_WATCHDOG_START_FILE).  Com imagem, vale a idade dela mesmo
+# na primeira execução: uma imagem velha (host religado depois de horas) é
+# dado parado de verdade, e o download já rodou antes nesta execução
 #
 # uso: compute_idle_minutes
 # retorno: imprime o número de minutos (inteiro, >= 0)
 #
 compute_idle_minutes()
 {
-    local li_now_epoch li_reference_epoch li_frame_epoch
+    local li_now_epoch li_reference_epoch
     li_now_epoch="$(date +%s)"
-    li_reference_epoch="$(read_watchdog_start_epoch || echo 0)"
 
-    if li_frame_epoch="$(find_newest_valid_frame_epoch)" && \
-       (( li_frame_epoch > li_reference_epoch )); then
-        li_reference_epoch="${li_frame_epoch}"
+    if ! li_reference_epoch="$(find_newest_valid_frame_epoch)"; then
+        li_reference_epoch="$(read_watchdog_start_epoch || echo 0)"
     fi
 
     # imagem "do futuro" (relógio do host atrasado): idade 0
@@ -1125,32 +1167,6 @@ is_data_stale()
     (( $(compute_idle_minutes) > GI_TIMEOUT_MIN ))
 
 } # is_data_stale
-
-# -------------------------------------------------------------------------------------
-# grava idle_minutes=<n> no arquivo de métricas, preservando as outras
-# chaves (frames=, last_update=)
-#
-# uso: update_idle_minutes_in_metrics <minutos>
-#
-update_idle_minutes_in_metrics()
-{
-    # parameters
-    local li_idle_minutes="$1"
-
-    # todas as linhas, menos a idle_minutes= antiga (se o arquivo não
-    # existir, o grep falha e o "|| true" segue com o conteúdo vazio)
-    local ls_other_metrics
-    ls_other_metrics="$(grep -v '^idle_minutes=' "${G19_METRICS}" 2>/dev/null || true)"
-
-    if [[ -z "${ls_other_metrics}" ]]; then
-        write_file_atomically "${G19_METRICS}" "idle_minutes=${li_idle_minutes}"
-        return 0
-    fi
-
-    write_file_atomically "${G19_METRICS}" \
-                          "$(printf '%s\nidle_minutes=%s' "${ls_other_metrics}" "${li_idle_minutes}")"
-
-} # update_idle_minutes_in_metrics
 
 # -------------------------------------------------------------------------------------
 # acha o arquivo de fonte do texto do alerta, nesta ordem:
@@ -1202,9 +1218,26 @@ resolve_alert_font_file()
 } # resolve_alert_font_file
 
 # -------------------------------------------------------------------------------------
-# monta o filtro drawtext do alerta: GS_ALERT_TEXT em branco, centralizado.
-# Com fonte, ela vai explícita (fontfile=); sem fonte, o drawtext usa a
-# padrão do fontconfig do ffmpeg -- se houver
+# opção de fonte do drawtext: "fontfile='<arquivo>':" ou vazia (sem fonte
+# achada, o drawtext usa a padrão do fontconfig do ffmpeg -- se houver)
+#
+# uso: build_font_option <arquivo de fonte ou "">
+# retorno: imprime a opção
+#
+build_font_option()
+{
+    # parameters
+    local ls_font_file="$1"
+
+    if [[ -n "${ls_font_file}" ]]; then
+        echo "fontfile='${ls_font_file}':"
+    fi
+
+} # build_font_option
+
+# -------------------------------------------------------------------------------------
+# monta o filtro drawtext do alerta de fundo sólido: GS_ALERT_TEXT em
+# branco, centralizado
 #
 # uso: build_alert_text_filter <arquivo de fonte ou "">
 # retorno: imprime o filtro
@@ -1214,20 +1247,131 @@ build_alert_text_filter()
     # parameters
     local ls_font_file="$1"
 
-    local ls_font_option=""
-    if [[ -n "${ls_font_file}" ]]; then
-        ls_font_option="fontfile='${ls_font_file}':"
-    fi
-
-    echo "drawtext=${ls_font_option}text='${GS_ALERT_TEXT}':fontcolor=white:fontsize=40:x=(w-text_w)/2:y=(h-text_h)/2"
+    echo "drawtext=$(build_font_option "${ls_font_file}")text='${GS_ALERT_TEXT}':fontcolor=white:fontsize=40:x=(w-text_w)/2:y=(h-text_h)/2"
 
 } # build_alert_text_filter
 
 # -------------------------------------------------------------------------------------
-# gera um MP4 e um GIF de alerta (fundo de cor sólida + filtro de vídeo) e os
-# publica no lugar da animação.  Os dois são gerados em temporários e só
-# publicados (mv) se ambos deram certo: o painel nunca vê o alerta num
-# formato e a animação velha no outro por causa de uma falha do ffmpeg.
+# legenda da faixa do alerta sobre a animação:
+# "<GS_ALERT_OVERLAY_TEXT> 14/11 21:00 UTC" (captura da imagem mais nova).
+# O ":" sai escapado ("\:"): sem isso o ffmpeg o lê como separador de opções
+#
+# uso: build_alert_overlay_text <epoch da imagem mais nova>
+# retorno: imprime o texto
+#
+build_alert_overlay_text()
+{
+    # parameters
+    local li_newest_frame_epoch="$1"
+
+    echo "${GS_ALERT_OVERLAY_TEXT} $(date -u -d "@${li_newest_frame_epoch}" '+%d/%m %H\:%M') UTC"
+
+} # build_alert_overlay_text
+
+# -------------------------------------------------------------------------------------
+# monta o filtro do alerta sobre a animação, aplicado depois da redução:
+#   1. faixa de GS_ALERT_BAND_COLOR no topo (1/10 da altura)
+#   2. moldura da mesma cor em volta da imagem
+#   3. a legenda em branco, centralizada na faixa.  A fonte é a maior que
+#      cabe: na largura (~0,7 da altura da fonte por caractere, maiúsculas
+#      em negrito, com folga de ~5%) e na faixa (metade da altura dela)
+# tamanhos proporcionais à imagem: valem para qualquer GI_ANIMATION_WIDTH
+#
+# uso: build_alert_overlay_filter <arquivo de fonte ou ""> <legenda>
+# retorno: imprime o filtro
+#
+build_alert_overlay_filter()
+{
+    # parameters
+    local ls_font_file="$1"
+    local ls_text="$2"
+
+    # entre aspas: a "," do min() não separa filtros
+    local ls_font_size="'min(h/20,w*1.35/${#ls_text})'"
+
+    printf '%s,%s,%s\n' \
+           "drawbox=x=0:y=0:w=iw:h=ih/10:color=${GS_ALERT_BAND_COLOR}:t=fill" \
+           "drawbox=x=0:y=0:w=iw:h=ih:color=${GS_ALERT_BAND_COLOR}:t=ih/80" \
+           "drawtext=$(build_font_option "${ls_font_file}")text='${ls_text}':fontcolor=white:fontsize=${ls_font_size}:x=(w-text_w)/2:y=(h/10-text_h)/2"
+
+} # build_alert_overlay_filter
+
+# -------------------------------------------------------------------------------------
+# publica um par MP4 + GIF já gerado em temporários (ver
+# build_temporary_output_path) no lugar da animação.  Só é chamada quando
+# os DOIS foram gerados: o painel nunca vê o alerta num formato e a
+# animação velha no outro
+#
+# uso: publish_video_pair <MP4 temporário> <GIF temporário>
+#
+publish_video_pair()
+{
+    # parameters
+    local ls_temporary_mp4="$1"
+    local ls_temporary_gif="$2"
+
+    mv "${ls_temporary_mp4}" "${G19_OUT}/${GOES1913_MP4}"
+    mv "${ls_temporary_gif}" "${G19_OUT}/${GOES1913_GIF}"
+
+} # publish_video_pair
+
+# -------------------------------------------------------------------------------------
+# gera o alerta SOBRE a última animação: as mesmas imagens de G19_RAW (ver
+# list_frames_for_animation), com a faixa de build_alert_overlay_filter e a
+# hora da imagem mais nova.  Quem olha o painel continua vendo as últimas
+# imagens, mas sabe que estão paradas e desde quando.  MP4 e GIF só são
+# publicados se os dois saírem
+#
+# uso: encode_overlay_alert_video_pair <arquivo de fonte ou "">
+# retorno: 0 se publicou os dois; 1 se não há imagem ou o ffmpeg falhou
+#          (nada é publicado)
+#
+encode_overlay_alert_video_pair()
+{
+    # parameters
+    local ls_font_file="$1"
+
+    local larr_frames=()
+    mapfile -t larr_frames < <(list_frames_for_animation)
+
+    if (( ${#larr_frames[@]} == 0 )); then
+        log "[info]: nenhuma imagem em ${G19_RAW} para o alerta sobre a animação."
+        return 1
+    fi
+
+    if ! link_frames_to_numbered_sequence "${larr_frames[@]}" || (( GI_LINKED_FRAME_COUNT == 0 )); then
+        log "[error]: sequência de frames do alerta incompleta."
+        return 1
+    fi
+
+    # a última da lista é a mais nova (ordem cronológica); mtime = captura
+    local li_newest_frame_epoch
+    li_newest_frame_epoch="$(stat -c %Y "${larr_frames[-1]}")" || return 1
+
+    local ls_overlay_filter
+    ls_overlay_filter="$(build_alert_overlay_filter "${ls_font_file}" \
+                         "$(build_alert_overlay_text "${li_newest_frame_epoch}")")"
+
+    local ls_temporary_mp4 ls_temporary_gif
+    ls_temporary_mp4="$(build_temporary_output_path alert mp4)"
+    ls_temporary_gif="$(build_temporary_output_path alert gif)"
+
+    encode_sequence_to_mp4 "${ls_temporary_mp4}" "${ls_overlay_filter}" || return 1
+
+    if ! encode_sequence_to_gif "${ls_temporary_gif}" "${ls_overlay_filter}"; then
+        rm -f "${ls_temporary_mp4}"
+        return 1
+    fi
+
+    publish_video_pair "${ls_temporary_mp4}" "${ls_temporary_gif}"
+
+} # encode_overlay_alert_video_pair
+
+# -------------------------------------------------------------------------------------
+# gera um MP4 e um GIF de alerta de FUNDO SÓLIDO (sem imagem: cor + filtro
+# de vídeo) e os publica no lugar da animação, os dois ou nenhum (ver
+# publish_video_pair).  Reserva para quando não há imagem em G19_RAW ou o
+# alerta sobre a animação falha
 #
 # uso: encode_alert_video_pair <cor de fundo> <filtro de vídeo>
 # retorno: 0 se publicou os dois, 1 se o ffmpeg falhou (nada é publicado)
@@ -1265,23 +1409,24 @@ encode_alert_video_pair()
         return 1
     fi
 
-    mv "${ls_temporary_mp4}" "${G19_OUT}/${GOES1913_MP4}"
-    mv "${ls_temporary_gif}" "${G19_OUT}/${GOES1913_GIF}"
+    publish_video_pair "${ls_temporary_mp4}" "${ls_temporary_gif}"
 
 } # encode_alert_video_pair
 
 # -------------------------------------------------------------------------------------
-# publica o alerta "sem dados" no lugar da animação (MP4 e GIF: o painel
-# pode exibir qualquer um), para deixar claro que as imagens estão
-# desatualizadas:
-#   1. fundo preto com o texto GS_ALERT_TEXT, na fonte de
-#      resolve_alert_font_file (sem fonte achada, tenta a padrão do ffmpeg)
-#   2. se isso falhar (ffmpeg sem drawtext/libfreetype, fonte ilegível),
-#      fundo GS_ALERT_FALLBACK_COLOR SEM texto: um alerta menos claro, mas
-#      ainda bem diferente da animação velha -- melhor que nenhum
+# publica o alerta "dados parados" no lugar da animação (MP4 e GIF: o painel
+# pode exibir qualquer um), tentando nesta ordem:
+#   1. a última animação com a faixa "SEM ATUALIZACAO - ULTIMA IMAGEM
+#      <hora>" (encode_overlay_alert_video_pair), na fonte de
+#      resolve_alert_font_file (sem fonte achada, a padrão do ffmpeg)
+#   2. sem imagem em G19_RAW (a retenção apagou todas) ou se 1 falhar:
+#      fundo preto com o texto GS_ALERT_TEXT
+#   3. se isso também falhar (ffmpeg sem drawtext/libfreetype, fonte
+#      ilegível): fundo GS_ALERT_FALLBACK_COLOR SEM texto -- um alerta menos
+#      claro, mas ainda bem diferente da animação -- melhor que nenhum
 #
 # uso: encode_unavailable_alert_video
-# retorno: 0 se publicou um dos dois, 1 se nem o alerta sem texto saiu
+# retorno: 0 se publicou algum dos três, 1 se nem o alerta sem texto saiu
 #
 encode_unavailable_alert_video()
 {
@@ -1291,12 +1436,19 @@ encode_unavailable_alert_video()
         ls_font_file=""
     fi
 
-    # 1. com texto
+    # 1. sobre a última animação
+    if encode_overlay_alert_video_pair "${ls_font_file}"; then
+        log "[info]: alerta publicado sobre a última animação."
+        return 0
+    fi
+
+    # 2. fundo sólido com texto
+    log "[warn]: alerta sobre a animação indisponível; publicando alerta de fundo sólido"
     if encode_alert_video_pair black "$(build_alert_text_filter "${ls_font_file}")"; then
         return 0
     fi
 
-    # 2. sem texto ("null" = filtro que não faz nada)
+    # 3. sem texto ("null" = filtro que não faz nada)
     log "[warn]: alerta com texto falhou (drawtext/fonte); publicando alerta sem texto (fundo ${GS_ALERT_FALLBACK_COLOR})"
     encode_alert_video_pair "${GS_ALERT_FALLBACK_COLOR}" null
 
@@ -1321,7 +1473,7 @@ mark_alert_active()
 # uma verificação do watchdog:
 #   0. primeira execução: começa a contar agora
 #      (initialize_watchdog_start_if_missing)
-#   1. calcula a idade da imagem mais nova e grava em idle_minutes=
+#   1. calcula a idade da imagem mais nova
 #   2. dados recentes -> termina
 #   3. alerta já publicado -> termina (não recodifica a cada execução)
 #   4. publica o vídeo de alerta e marca o alerta como ativo
@@ -1339,8 +1491,6 @@ check_data_staleness_and_alert()
 
     local li_idle_minutes
     li_idle_minutes="$(compute_idle_minutes)"
-
-    update_idle_minutes_in_metrics "${li_idle_minutes}"
 
     if (( li_idle_minutes <= GI_TIMEOUT_MIN )); then
         return 0

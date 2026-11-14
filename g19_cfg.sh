@@ -11,7 +11,13 @@
 # todo caminho deriva de G19_PATH, que pode ser sobreposto pelo ambiente
 # (ex.: G19_PATH=/tmp/g19 bash g19_run.sh) para testar sem tocar na produção.
 #
-# 2026.nov  mlabru  - estado em vez de evento: GS_LAST_EVENT_FILE dá lugar a
+# 2026.nov  mlabru  - sai G19_METRICS (.g19_metrics.txt): ninguém o lia, e o
+#                     status JSON já publica o mesmo
+#                   - alerta sobre a última animação: GS_ALERT_OVERLAY_TEXT,
+#                     GS_ALERT_BAND_COLOR; GI_WATCHDOG_TIMEOUT_SEC 60 -> 90
+#                     (o alerta agora recodifica as imagens) e
+#                     GI_RUN_TIMEOUT_SEC 420 -> 390 para caber
+#                   - estado em vez de evento: GS_LAST_EVENT_FILE dá lugar a
 #                     GS_WATCHDOG_START_FILE (o watchdog mede a idade da
 #                     imagem mais nova) e entra GS_ANIMATION_FRAMES_FILE
 #                     (imagens da animação publicada, para regerar só
@@ -107,8 +113,8 @@ GOES1913_STATUS="goes1913_status.json"
 
 # epoch (segundos) da primeira execução do pipeline neste host.  O watchdog
 # mede a idade da imagem válida mais nova de G19_RAW; este arquivo só vale
-# quando não há imagem (máquina nova, ou a retenção já apagou todas) ou ela
-# é anterior a ele: dá à primeira execução a carência de GI_TIMEOUT_MIN
+# quando não há imagem nenhuma (máquina nova, ou a retenção já apagou
+# todas): dá à primeira execução sem imagem a carência de GI_TIMEOUT_MIN
 GS_WATCHDOG_START_FILE="${G19_STATE}/.g19_watchdog_start"
 # imagens (nomes, da mais antiga para a mais nova) da animação publicada.
 # só existe quando MP4 e GIF publicados são exatamente estas imagens: a
@@ -119,9 +125,6 @@ GS_ANIMATION_FRAMES_FILE="${G19_STATE}/.g19_animation_frames"
 # arquivo (e não uma variável) para sobreviver entre execuções do cron: o
 # alerta não é recodificado a cada execução
 GS_ALERT_ACTIVE_FILE="${G19_STATE}/.g19.alert_active"
-# métricas: arquivo de ESTADO "chave=valor" (no máximo uma linha por chave:
-# frames=, last_update=, idle_minutes=), sempre reescrito inteiro via tmp+mv
-G19_METRICS="${G19_STATE}/.g19_metrics.txt"
 
 # trava de instância: impede que duas execuções do cron rodem ao mesmo tempo
 # (uma rodada lenta ainda em andamento quando o cron dispara a próxima).
@@ -170,11 +173,12 @@ GI_DOWNLOAD_RETRY_MAX_TIME_SEC=90
 # do watchdog (o ffmpeg do alerta) de uma execução.  Esgotado, a etapa é
 # encerrada (SIGTERM, e SIGKILL GI_RUN_KILL_AFTER_SEC depois) e a execução
 # segue: o watchdog roda mesmo se o trabalho travou, e o status sai mesmo
-# se o watchdog travou.  A soma (420 + 30 + 60 + 30 = 540) tem de ficar
-# abaixo do intervalo do cron (600 s).  Podem ser sobrepostos pelo ambiente
-# (testes)
-GI_RUN_TIMEOUT_SEC="${GI_RUN_TIMEOUT_SEC:-420}"
-GI_WATCHDOG_TIMEOUT_SEC="${GI_WATCHDOG_TIMEOUT_SEC:-60}"
+# se o watchdog travou.  A soma (390 + 30 + 90 + 30 = 540) tem de ficar
+# abaixo do intervalo do cron (600 s).  O watchdog precisa de folga: o
+# alerta recodifica as imagens da animação (~10 s com 10 imagens).  Podem
+# ser sobrepostos pelo ambiente (testes)
+GI_RUN_TIMEOUT_SEC="${GI_RUN_TIMEOUT_SEC:-390}"
+GI_WATCHDOG_TIMEOUT_SEC="${GI_WATCHDOG_TIMEOUT_SEC:-90}"
 GI_RUN_KILL_AFTER_SEC=30
 
 # quadros por segundo da animação (GIF e MP4)
@@ -193,7 +197,17 @@ GI_MP4_CRF=23
 # sobreposto pelo ambiente
 GI_STATUS_MAX_AGE_MIN="${GI_STATUS_MAX_AGE_MIN:-25}"
 
-# texto, tamanho e duração (segundos) do vídeo de alerta "sem dados"
+# alerta "dados parados" com imagens: a última animação, com uma faixa de
+# GS_ALERT_BAND_COLOR no topo (e uma moldura da mesma cor) com o texto
+# "<GS_ALERT_OVERLAY_TEXT> DD/MM hh:mm UTC" (captura da imagem mais nova).
+# Quem olha o painel vê que os dados estão parados e desde quando, sem
+# perder as últimas imagens.  O texto não pode ter "'" nem "%"
+GS_ALERT_OVERLAY_TEXT="SEM ATUALIZACAO - ULTIMA IMAGEM"
+GS_ALERT_BAND_COLOR="darkred@0.9"
+
+# alerta "sem dados" SEM imagens em G19_RAW (a retenção apagou todas, ou
+# máquina nova), ou se o alerta sobre a animação falhar: texto, tamanho e
+# duração (segundos) do vídeo de fundo sólido
 GS_ALERT_TEXT="IMAGEM GOES-19 INDISPONIVEL"
 GS_ALERT_SIZE="800x600"
 GI_ALERT_DURATION_SEC=10
