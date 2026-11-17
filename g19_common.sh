@@ -20,6 +20,9 @@
 # sempre "source"ado (depois de g19_cfg.sh), nunca executado.  Só define
 # funções: nada roda no source.
 #
+# 2026.nov  mlabru  cls_common.sh vem de CLS_LIB (cls.env), com o symlink
+#                   ao lado do script como reserva; met_log -> cls_log
+#
 # 2026.nov  mlabru  - alerta sobre a última animação
 #                     (encode_overlay_alert_video_pair): as imagens de
 #                     G19_RAW com uma faixa "SEM ATUALIZACAO - ULTIMA IMAGEM
@@ -109,7 +112,7 @@
 #                     safe_write -> write_file_atomically, remote_path ->
 #                     build_remote_month_url, touch_from_filename ->
 #                     set_mtime_from_filename_timestamp
-#                   - log() por cima do met_log (cls_common.sh): UTC,
+#                   - log() por cima do cls_log (cls_common.sh): UTC,
 #                     rotação e nível [error] (era [erro])
 #
 # 2025.nov  mlabru  initial version (Linux/Bash)
@@ -118,8 +121,8 @@
 #             variáveis de g19_cfg.sh
 # shellcheck shell=bash
 
-# check_log_size e met_log (cls_common.sh, compartilhado pelos projetos met)
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cls_common.sh"
+# check_log_size e cls_log (cls_common.sh, compartilhado pelos projetos cls)
+source "${CLS_LIB:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}/cls_common.sh"
 
 # quantidade de imagens novas baixadas na última chamada de download_new_files.
 # é global porque a função também escreve log, então não dá para "devolver"
@@ -135,14 +138,14 @@ declare -gi GI_LINKED_FRAME_COUNT=0
 # ═════════════════════════════════════════════════════════════════════════════════════
 
 # -------------------------------------------------------------------------------------
-# logger com timestamp UTC e rotação (met_log): grava em G19_LOG, ecoando em
+# logger com timestamp UTC e rotação (cls_log): grava em G19_LOG, ecoando em
 # stderr -- o nível ([info]/[warn]/[error]) vem no início da mensagem
 #
 # uso: log "[info]: mensagem"
 #
 log()
 {
-    met_log "${G19_LOG}" "${G19_LOG_ERR}" "$@"
+    cls_log "${G19_LOG}" "${G19_LOG_ERR}" "$@"
 
 } # log
 

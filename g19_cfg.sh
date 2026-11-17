@@ -11,6 +11,12 @@
 # todo caminho deriva de G19_PATH, que pode ser sobreposto pelo ambiente
 # (ex.: G19_PATH=/tmp/g19 bash g19_run.sh) para testar sem tocar na produção.
 #
+# 2026.nov  mlabru  - cls.env (CLS_ENV_FILE, padrão ~/.config/cls/cls.env)
+#                     carregado antes dos padrões; cls_common.sh vem de
+#                     CLS_LIB, com o symlink ao lado do script como reserva
+#                   - prefixo met -> cls (cls_log, cls_check_test_env,
+#                     CLS_ENV, CLS_TST_ROOT)
+#
 # 2026.nov  mlabru  - sai G19_METRICS (.g19_metrics.txt): ninguém o lia, e o
 #                     status JSON já publica o mesmo
 #                   - alerta sobre a última animação: GS_ALERT_OVERLAY_TEXT,
@@ -54,7 +60,7 @@
 #                   - refatoração para legibilidade: números mágicos dos
 #                     scripts viraram constantes nomeadas aqui (janela
 #                     remota, intervalos, fps, texto/tamanho do alerta)
-#                   - G19_LOG_ERR, exigido pelo met_log (cls_common.sh)
+#                   - G19_LOG_ERR, exigido pelo cls_log (cls_common.sh)
 #                   - G19_PATH e REMOTE_URL aceitam sobreposição pelo
 #                     ambiente (testes)
 #                   - corrigido: a janela remota (15) era maior que a
@@ -67,6 +73,15 @@
 #
 # depends on: bash
 # shellcheck shell=bash
+
+# < ambiente da instalação >-----------------------------------------------------------
+
+# ambiente da instalação (cls.env: CLS_LIB e sobreposições), carregado
+# antes dos padrões abaixo; "set -a" exporta para os programas Python.
+# Precedência: ambiente do processo > cls.env > padrões deste arquivo (ver
+# cls.common/etc/cls.env.example)
+CLS_ENV_FILE="${CLS_ENV_FILE:-${HOME:-}/.config/cls/cls.env}"
+if [ -r "${CLS_ENV_FILE}" ]; then set -a; source "${CLS_ENV_FILE}"; set +a; fi
 
 # < origem dos dados >-----------------------------------------------------------------
 
@@ -98,7 +113,7 @@ G19_TEMP="${G19_BASE}/temp"
 G19_LOGS="${G19_PATH}/logs"
 # log da aplicação
 G19_LOG="${G19_LOGS}/goes1913.log"
-# log de erros (exigido pelo met_log; também rotacionado)
+# log de erros (exigido pelo cls_log; também rotacionado)
 G19_LOG_ERR="${G19_LOGS}/goes1913.err"
 
 # < arquivos de saída e de estado >----------------------------------------------------
