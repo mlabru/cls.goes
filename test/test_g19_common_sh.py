@@ -8,6 +8,8 @@ testes das funções bash de g19_common.sh, chamadas via subprocess: carrega
 g19_cfg.sh + g19_common.sh com G19_PATH apontando para um diretório
 temporário (nada toca a produção) e executa uma função.
 
+2026.nov  mlabru  test_alerta_so_depois_de_gi_timeout_min: idade 15 (era 23),
+                  que dependia da hora do relógio (falhava ~30% do tempo)
 2026.nov  mlabru  alerta sobre a última animação; sem o arquivo de métricas
 2026.nov  mlabru  estado em vez de evento: idade pela imagem mais nova,
                   animação regerada quando a lista de imagens muda,
@@ -968,7 +970,12 @@ def test_alerta_apaga_a_lista_e_a_volta_dos_dados_regera(tmp_path):
     assert 0 == lproc.returncode, lproc.stderr
     assert "0" == lproc.stdout.strip()
 
-@pytest.mark.parametrize("fi_newest_age_min, fv_alert", [(23, False),   # um ou dois horários perdidos
+# _write_fresh_frames alinha a imagem mais nova ao múltiplo de 10 min: a
+# idade real fica entre a pedida e a pedida + 10.  Com 23 ela passava de
+# GI_TIMEOUT_MIN (30) a partir de 7 min depois de cada múltiplo de 10 e o
+# teste falhava conforme a hora; 15 (real 15..25) e 35 (real 35..45) ficam
+# sempre do lado certo
+@pytest.mark.parametrize("fi_newest_age_min, fv_alert", [(15, False),   # um ou dois horários perdidos
                                                          (35, True)])   # dados parados
 def test_alerta_so_depois_de_gi_timeout_min(tmp_path, fi_newest_age_min, fv_alert):
     _write_fresh_frames(tmp_path, fi_newest_age_min=fi_newest_age_min)
